@@ -83,7 +83,10 @@ struct FirstStartView: View {
             default:
                 return "Vi fandt \(Format.count(store.discovered.count)). Den nærmeste er valgt. Tryk på en anden for at skifte."
             }
-        case .connecting: return "Vi tjekker, at \(selectedName) kan bruges."
+        case .connecting:
+            return store.waitingForValidReading
+                ? "Basen svarer, men sonden sender ingen måling. Tag sonden ud af laderen."
+                : "Vi tjekker, at \(selectedName) kan bruges."
         case .failed: return "\(selectedName) svarer ikke, som appen forventer. Prøv en anden base."
         case .done: return "Appen husker \(selectedName) og forbinder selv næste gang."
         }

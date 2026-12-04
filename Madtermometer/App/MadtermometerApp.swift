@@ -1,33 +1,27 @@
 import SwiftUI
 
-/// Wires the store to the real or simulated base.
+/// Wires the store to the real base, or to the demo base in demo mode.
 @MainActor
 final class AppModel {
     static let shared = AppModel()
 
     let store: ThermoStore
-    /// Set while the app runs without the real protocol.
-    let simulator: SimulatedBase?
-    private let bluetoothAccess: BluetoothAccess?
+    let simulator: SimulatedBase
+    private let bluetoothAccess = BluetoothAccess()
 
     private init() {
         let notifier = Notifier()
-        let link: BaseLink
-        if BaseProtocol.isConfigured {
-            link = BluetoothBase()
-            simulator = nil
-            bluetoothAccess = nil
-        } else {
-            let sim = SimulatedBase()
-            let access = BluetoothAccess()
-            sim.permissionProvider = { BluetoothAccess.hasPermission }
-            sim.activator = { [weak access] in access?.activate() }
-            access.onChange = { [weak sim] a in sim?.setAvailability(a) }
-            link = sim
-            simulator = sim
-            bluetoothAccess = access
-        }
-        store = ThermoStore(link: link, phone: PhoneAlarmPlayer(), notifier: notifier)
+        let sim = SimulatedBase()
+        let access = bluetoothAccess
+        sim.permissionProvider = { BluetoothAccess.hasPermission }
+        sim.activator = { [weak access] in access?.activate() }
+        access.onChange = { [weak sim] a in sim?.setAvailability(a) }
+        simulator = sim
+
+        let links = LinkSwitch(real: BluetoothBase(), demo: sim, useDemo: false)
+        store = ThermoStore(link: links, phone: PhoneAlarmPlayer(), notifier: notifier)
+        links.setDemo(store.demoMode)
+        store.demoSwitcher = { [weak links] on in links?.setDemo(on) }
         notifier.onAlarmTapped = { [weak store] in store?.stopAlarm() }
         store.start()
     }

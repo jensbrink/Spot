@@ -65,7 +65,7 @@ final class ThermoStore {
     private(set) var phoneSound = true
     private(set) var baseSound = true
     private(set) var shortcuts = Shortcut.defaults
-    var unit: TempUnit = .celsius { didSet { persist() } }
+    var unit: TempUnit = .celsius { didSet { persist(); if !restoring { syncBase() } } }
     var keepAwake = true { didSet { persist() } }
     var lowBatteryLimit = 20 { didSet { persist(); checkBatteries() } }
 
@@ -83,6 +83,10 @@ final class ThermoStore {
     private(set) var pill: Pill?
     private(set) var notificationPermission: NotificationPermission = .notDetermined
     private(set) var dragging = false
+    /// Demo: a simulated base instead of the real one.
+    private(set) var demoMode = false
+    @ObservationIgnored var demoSwitcher: ((Bool) -> Void)?
+    @ObservationIgnored private var lastSent: BaseAlarmSetting?
 
     // Derived each tick
     private(set) var phase: ScreenPhase = .searching
@@ -151,8 +155,18 @@ final class ThermoStore {
     /// Target reached: red form, white number and ring.
     var targetReached: Bool {
         guard let t = target, let r = latest, phase == .live || phase == .frozen else { return false }
-        return r.internalC >= t - 0.0001
+        return reached(r.internalC, t)
     }
+
+    /// The target counts as reached when the number on screen shows it.
+    /// (The base gets the target in whole °F and may beep a few tenths earlier.)
+    func reached(_ c: Double, _ t: Double) -> Bool {
+        unit.display(c).rounded() >= unit.display(t).rounded()
+    }
+
+    /// After "Stop lyd", the alarm re-arms once the meat is this far below the target,
+    /// so small wobbles around the target don't start it again.
+    static let rearmMargin = 1.0
 
     var showsValue: Bool { [.live, .frozen, .stale].contains(phase) }
 
@@ -233,7 +247,7 @@ final class ThermoStore {
         dragging = false
         alarm = .idle
         persist()
-        sendSetting()
+        syncBase()
         if let t = target {
             showPill(summary(t))
             warnIfNotificationsOff()
@@ -246,7 +260,7 @@ final class ThermoStore {
         alarm = .idle
         target = c.map { min(100, max(0, $0)) }
         persist()
-        sendSetting()
+        syncBase()
         evaluateAlarm()
     }
 
@@ -263,8 +277,8 @@ final class ThermoStore {
     func toggleBaseSound() {
         baseSound.toggle()
         persist()
-        sendSetting()
         if !baseSound, alarm == .ringing { link.stopBeep() }
+        syncBase()
         guard let t = target else { return }
         showPill(baseSound ? "Basen bipper ved \(unit.label(t))" : "Basen bipper ikke")
     }
@@ -289,13 +303,14 @@ final class ThermoStore {
     private func evaluateAlarm() {
         guard let t = target, !dragging, let r = latest, phase == .live || phase == .frozen,
               !latestIsFromEarlier else { return }
-        if r.internalC >= t - 0.0001 {
+        if reached(r.internalC, t) {
             if alarm == .idle { ring() }
-        } else {
-            // Below the target re-arms the alarm.
-            if alarm == .ringing { silencePhoneAndNotifications() }
+        } else if r.internalC < t - Self.rearmMargin, alarm == .stopped {
+            // Clearly below the target again: re-arm, and give the base its target back.
             alarm = .idle
+            syncBase()
         }
+        // A ringing alarm keeps ringing until it is stopped.
     }
 
     private func ring() {
@@ -312,6 +327,9 @@ final class ThermoStore {
         alarm = .stopped
         silencePhoneAndNotifications()
         link.stopBeep()
+        // The base repeats its alarm every few minutes while above the target.
+        // Take the target off the base until the alarm is re-armed.
+        syncBase()
     }
 
     private func silencePhoneAndNotifications() {
@@ -394,7 +412,7 @@ final class ThermoStore {
             linkPhase = p
             if p == .connected {
                 connectedSince = Date()
-                if !wasConnected { sendSetting() }
+                if !wasConnected { syncBase(force: true) }
             } else {
                 connectedSince = nil
                 targetAcknowledged = false
@@ -426,13 +444,30 @@ final class ThermoStore {
             targetAcknowledged = true
 
         case .buttonPressed:
-            stopAlarm()
+            if alarm == .ringing {
+                stopAlarm()
+            } else if alarm == .idle, baseSound, let t = target, let r = latest, r.internalC >= t - Self.rearmMargin {
+                // The base beeped first (whole °F target) and was stopped on the base itself.
+                alarm = .stopped
+                syncBase()
+            }
+            // Otherwise it is the echo of our own stop command.
         }
     }
 
-    private func sendSetting() {
+    /// What the base should hold right now.
+    var wantedBaseSetting: BaseAlarmSetting {
+        BaseAlarmSetting(targetC: baseSound && alarm != .stopped ? target : nil, unit: unit)
+    }
+
+    /// Sends the wanted setting when it changed, or always after a (re)connect,
+    /// because target sync is what starts the base's temperature stream.
+    private func syncBase(force: Bool = false) {
+        let s = wantedBaseSetting
+        guard force || s != lastSent else { return }
+        lastSent = s
         targetAcknowledged = false
-        link.send(BaseAlarmSetting(targetC: baseSound ? target : nil))
+        link.send(s)
     }
 
     private func checkBatteries() {
@@ -444,7 +479,8 @@ final class ThermoStore {
                     notifier.postInfo(id: "battery-\(key)", title: "Lavt batteri i \(name)",
                                       body: "Der er \(level) % tilbage.")
                 }
-            } else {
+            } else if level > lowBatteryLimit + 5 {
+                // Readings wobble a few percent; only re-arm the warning well above the limit.
                 batteryWarned.remove(key)
             }
         }
@@ -603,7 +639,19 @@ final class ThermoStore {
         batteries = Batteries()
         firmware = nil
         linkPhase = .idle
+        lastSent = nil
         persist()
+    }
+
+    /// Settings → "Demo uden base". Forgets the base; first start follows.
+    func setDemoMode(_ on: Bool) {
+        guard on != demoMode else { return }
+        forgetBase()
+        history = History()
+        HistoryStore.save(history)
+        demoMode = on
+        persist()
+        demoSwitcher?(on)
     }
 
     // MARK: - Persistence
@@ -617,6 +665,7 @@ final class ThermoStore {
         var unit: TempUnit
         var keepAwake: Bool
         var lowBatteryLimit: Int
+        var demo: Bool?
     }
 
     @ObservationIgnored private var restoring = false
@@ -624,7 +673,8 @@ final class ThermoStore {
     private func persist() {
         guard !restoring else { return }
         let s = Saved(base: savedBase, target: target, phoneSound: phoneSound, baseSound: baseSound,
-                      shortcuts: shortcuts, unit: unit, keepAwake: keepAwake, lowBatteryLimit: lowBatteryLimit)
+                      shortcuts: shortcuts, unit: unit, keepAwake: keepAwake, lowBatteryLimit: lowBatteryLimit,
+                      demo: demoMode)
         if let data = try? JSONEncoder().encode(s) { defaults.set(data, forKey: "indstillinger") }
     }
 
@@ -640,6 +690,13 @@ final class ThermoStore {
         unit = s.unit
         keepAwake = s.keepAwake
         lowBatteryLimit = s.lowBatteryLimit
+        demoMode = s.demo ?? false
+        // A demo base saved by an earlier version: real bases have UUID ids.
+        if !demoMode, let b = savedBase, UUID(uuidString: b.id) == nil {
+            savedBase = nil
+            history = History()
+            HistoryStore.save(history)
+        }
         restoring = false
     }
 }

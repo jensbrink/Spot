@@ -284,7 +284,7 @@ struct FormField: View {
             return store.searchStage == 2 ? "Søger stadig. Er basen tændt?"
                 : store.searchStage == 1 ? "Søger efter basen" : ""
         case .connecting:
-            return store.waitingForValidReading ? "Venter på en gyldig måling fra sonden" : ""
+            return store.waitingForValidReading ? "Ingen måling fra sonden. Tag den ud af laderen." : ""
         default: return ""
         }
     }

@@ -10,6 +10,8 @@ struct SettingsView: View {
     @State private var confirmForget = false
     @State private var resetDone = false
     @State private var resetTask: Task<Void, Never>?
+    @State private var pendingDemo: Bool?
+    @State private var showLog = false
     @Environment(\.openURL) private var openURL
 
     var body: some View {
@@ -20,7 +22,8 @@ struct SettingsView: View {
                     baseCard.padding(.top, 18)
                     messages.padding(.top, 32)
                     display.padding(.top, 32)
-                    if let simulator {
+                    troubleshooting.padding(.top, 32)
+                    if store.demoMode, let simulator {
                         SimulatorPanel(sim: simulator).padding(.top, 40)
                     }
                     Spacer(minLength: 32)
@@ -39,6 +42,8 @@ struct SettingsView: View {
         .background(Color.bg.ignoresSafeArea())
         .overlay(alignment: .leading) { edgeSwipe }
         .overlay { forgetSheet }
+        .overlay { demoSheet }
+        .sheet(isPresented: $showLog) { BluetoothLogView() }
     }
 
     // MARK: Header
@@ -256,8 +261,74 @@ struct SettingsView: View {
 
     private var footer: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-        guard store.savedBase != nil else { return "Version \(version)" }
-        return "Version \(version) · Basens firmware \(store.firmware ?? "–")"
+        guard store.savedBase != nil, let firmware = store.firmware else { return "Version \(version)" }
+        return "Version \(version) · Basens firmware \(firmware)"
+    }
+
+    // MARK: Troubleshooting
+
+    private var troubleshooting: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sectionTitle("Fejlsøgning")
+            row(divider: true) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Demo uden base").font(.sora(15)).foregroundStyle(Color.ink)
+                    Text("Prøv appen med en simuleret base")
+                        .font(.sora(13))
+                        .foregroundStyle(Color.inkSecondary)
+                }
+                Spacer()
+                DesignSwitch(isOn: Binding(get: { store.demoMode }, set: { on in
+                    if store.savedBase == nil { store.setDemoMode(on) } else { pendingDemo = on }
+                }), label: "Demo uden base")
+            }
+            row(divider: false) {
+                Text("Bluetooth-log").font(.sora(15)).foregroundStyle(Color.ink)
+                Spacer()
+                QuietButton(title: "Vis") { showLog = true }
+            }
+        }
+    }
+
+    private var demoSheet: some View {
+        BottomSheet(isPresented: pendingDemo != nil, topPadding: 28, onDismiss: { pendingDemo = nil }) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(pendingDemo == true ? "Skift til demo?" : "Brug den rigtige base?")
+                    .font(.sora(22, .semibold))
+                    .foregroundStyle(Color.ink)
+                Text("Appen glemmer \(store.savedBase?.name ?? "basen"), og du vælger en base igen. Historikken bliver slettet.")
+                    .font(.sora(15))
+                    .lineSpacing(22 - 15 * 1.26)
+                    .foregroundStyle(Color.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 12) {
+                    Button { pendingDemo = nil } label: {
+                        Text("Annullér")
+                            .font(.sora(15, .semibold))
+                            .foregroundStyle(Color.ink)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 54)
+                            .background(Capsule().fill(Color.quiet))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(PressStyle())
+                    Button {
+                        if let on = pendingDemo { store.setDemoMode(on) }
+                        pendingDemo = nil
+                    } label: {
+                        Text("Skift")
+                            .font(.sora(15, .semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 54)
+                            .background(Capsule().fill(Color.ink))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(PressStyle())
+                }
+                .padding(.top, 12)
+            }
+        }
     }
 
     // MARK: Building blocks
@@ -459,6 +530,40 @@ private struct SimulatorPanel: View {
             Slider(value: value, in: range, step: step, onEditingChanged: { editing in
                 if !editing { onEnd() }
             })
+        }
+    }
+}
+
+/// Recent Bluetooth events, to share when something doesn't work.
+private struct BluetoothLogView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(text.isEmpty ? "Ingen hændelser endnu." : text)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Color.ink)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+            }
+            .background(Color.bg)
+            .onAppear { text = DiagnosticsLog.shared.text }
+            .navigationTitle("Bluetooth-log")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Luk") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    ShareLink(item: text)
+                }
+                ToolbarItem(placement: .bottomBar) {
+                    Button("Opdater") { text = DiagnosticsLog.shared.text }
+                }
+            }
         }
     }
 }

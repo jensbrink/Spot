@@ -61,7 +61,11 @@ final class SimulatedBase: BaseLink {
 
     // MARK: BaseLink
 
-    func activate() { activator?() }
+    func activate() {
+        activator?()
+        // Re-announce, e.g. after switching to demo mode.
+        if availability != .unknown { onEvent?(.availability(availability)) }
+    }
 
     /// Called by `BluetoothAccess` with the real Bluetooth state.
     func setAvailability(_ a: BluetoothAvailability) {

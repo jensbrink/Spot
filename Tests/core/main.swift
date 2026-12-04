@@ -32,6 +32,28 @@ var failures = 0
 func check(_ c: Bool, _ msg: String, line: Int = #line) { if !c { failures += 1; print("FAIL \(line): \(msg)") } }
 
 MainActor.assumeIsolated {
+    let baseA = "11111111-2222-3333-4444-555555555555"
+    // Temprobe protocol (examples from temprobe-protocol.md)
+    func bytes(_ h: String) -> [UInt8] { h.split(separator: " ").map { UInt8($0, radix: 16)! } }
+    check(Temprobe.decode(characteristic: "FFF5", bytes("EA 00 E3 00 F6 FF F6 FF")) == .temperatures(internalC: 23.4, ambientC: 22.7), "temp frame")
+    check(Temprobe.decode(characteristic: "fff5", bytes("F6 FF E3 00 F6 FF F6 FF")) == .temperatures(internalC: nil, ambientC: 22.7), "no reading")
+    check(Temprobe.decodeTemp(0x64, 0x80) == -10, "negative clamp")
+    check(Temprobe.decodeTemp(0x05, 0x80) == -0.5, "sign magnitude")
+    check(Temprobe.decodeTemp(0, 0) == 0, "real zero")
+    check(Temprobe.decode(characteristic: "FFF5", [1,2,3,4,5]) == .placeholder, "placeholder")
+    check(Temprobe.decode(characteristic: "FFF5", bytes("EA 00 E3")) == .unknown, "bad length")
+    check(Temprobe.decode(characteristic: "FFF1", bytes("24 32 64 00 00 00 00 24")) == .battery(base: 50, probe: 100), "battery")
+    check(Temprobe.decode(characteristic: "FFF1", bytes("25 00 00 00 00 00 00 25")) == .alarmCleared, "cleared")
+    check(Temprobe.hex(Temprobe.target(channel: 1, maximumC: 40)) == "22 01 01 68 00 00 00 22", "target 40C")
+    check(Temprobe.hex(Temprobe.target(channel: 1, maximumC: 5)) == "22 01 01 29 00 00 00 22", "target 5C (test log)")
+    check(Temprobe.hex(Temprobe.target(channel: 2, maximumC: nil)) == "22 02 00 00 00 00 00 22", "ambient none")
+    check(Temprobe.hex(Temprobe.batteryQuery) == "24 00 00 00 00 00 00 24", "battery query")
+    check(Temprobe.hex(Temprobe.cooking(true)) == "28 01 01 00 00 00 00 28", "cook start (test log)")
+    check(Temprobe.hex(Temprobe.enableAlarm) == "26 01 00 00 00 00 00 26", "enable (test log)")
+    check(Temprobe.hex(Temprobe.unit(fahrenheit: false)) == "23 00 05 00 00 00 00 23", "unit C")
+    check(Temprobe.fahrenheit(54) == 129 && Temprobe.fahrenheit(60) == 140, "F rounding")
+    check(Temprobe.sync(targetC: nil, fahrenheitDisplay: false).count == 5, "sync none")
+
     // Motion
     check(abs(CubicBezier.easeInOut.value(0.5) - 0.5) < 0.01, "easeInOut mid")
     check(CubicBezier.springy.value(0.5) > 1.0, "springy overshoots")
@@ -66,16 +88,16 @@ MainActor.assumeIsolated {
     check(store.setupStep == .searching, "permission -> searching rings")
     link.onEvent?(.availability(.poweredOn))
     check(link.discovering, "discovery started")
-    link.onEvent?(.discovered([DiscoveredBase(id: "A", name: "Base A", strength: 0.3)]))
+    link.onEvent?(.discovered([DiscoveredBase(id: baseA, name: "Base A", strength: 0.3)]))
     link.onEvent?(.discovered([DiscoveredBase(id: "B", name: "Base B", strength: 0.9)]))
     check(store.discovered.count == 2 && store.selectedBaseID == "B", "strongest preselected")
-    store.chooseBase("A"); store.useSelectedBase()
-    check(store.setupStep == .connecting && link.connects == ["A"], "connecting A")
+    store.chooseBase(baseA); store.useSelectedBase()
+    check(store.setupStep == .connecting && link.connects == [baseA], "connecting A")
     link.onEvent?(.phase(.connected))
     link.onEvent?(.reading(Reading(time: Date(), internalC: 21, ambientC: 21), valid: true))
     let exp = Date().addingTimeInterval(1.5)
     while Date() < exp { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
-    check(store.setupStep == .done && store.savedBase?.id == "A", "done + saved")
+    check(store.setupStep == .done && store.savedBase?.id == baseA, "done + saved")
     store.finishSetup()
     check(store.route == .main, "main route")
     check(store.phase == .live, "live, got \(store.phase)")
@@ -93,10 +115,16 @@ MainActor.assumeIsolated {
     check(phone.starts == 1, "only once")
     store.stopAlarm()
     check(store.alarm == .stopped && !phone.isRinging && link.stops == 1, "stop lyd")
+    check(link.sent.last?.targetC == nil, "base target removed after stop")
+    link.onEvent?(.buttonPressed)
+    check(store.alarm == .stopped, "echo of stop ignored")
+    link.onEvent?(.reading(Reading(time: Date().addingTimeInterval(3), internalC: 59.5, ambientC: 121), valid: true))
+    check(store.alarm == .stopped, "no re-arm within 1 degree")
     link.onEvent?(.reading(Reading(time: Date().addingTimeInterval(4), internalC: 62, ambientC: 121), valid: true))
     check(store.alarm == .stopped, "stays stopped above target")
     link.onEvent?(.reading(Reading(time: Date().addingTimeInterval(6), internalC: 58, ambientC: 121), valid: true))
     check(store.alarm == .idle, "re-armed below")
+    check(link.sent.last?.targetC == 60, "base target back after re-arm")
     // Background ringing -> notification
     store.setActive(false); phone.isRinging = false
     link.onEvent?(.reading(Reading(time: Date().addingTimeInterval(8), internalC: 60, ambientC: 121), valid: true))
@@ -104,6 +132,21 @@ MainActor.assumeIsolated {
     link.onEvent?(.buttonPressed)
     check(store.alarm == .stopped, "base button stops")
     store.setActive(true)
+    // Display-rounded trigger: 59.6 shows as 60
+    store.setTarget(62)
+    link.onEvent?(.reading(Reading(time: Date().addingTimeInterval(9), internalC: 61.6, ambientC: 121), valid: true))
+    check(store.alarm == .ringing, "rings when screen shows target")
+    store.stopAlarm()
+    // Base beeped first and was stopped on the base
+    link.onEvent?(.reading(Reading(time: Date().addingTimeInterval(10), internalC: 59.4, ambientC: 121), valid: true))
+    store.setTarget(60)
+    check(store.alarm == .idle, "idle at 59.4")
+    link.onEvent?(.buttonPressed)
+    check(store.alarm == .stopped && link.sent.last?.targetC == nil, "base-first stop syncs app")
+    store.setTarget(60)
+    store.unit = .fahrenheit
+    check(link.sent.last?.unit == .fahrenheit, "unit synced to base")
+    store.unit = .celsius
     // Toggle sounds
     store.toggleBaseSound(); check(store.pill?.text == "Basen bipper ikke" && link.sent.last?.targetC == nil, "base off")
     store.togglePhoneSound(); check(store.pill?.text == "Telefonen er lydløs", "phone off")
@@ -124,12 +167,17 @@ MainActor.assumeIsolated {
     link.onEvent?(.batteries(Batteries(probe: 11, base: 64))); check(notes.infos.count == 1, "warn once")
     // Persistence
     let store2 = ThermoStore(link: FakeLink(), phone: FakePhone(), notifier: FakeNotifier(), defaults: defaults, history: History())
-    check(store2.savedBase?.id == "A" && store2.target == 60 && !store2.phoneSound, "restored")
+    check(store2.savedBase?.id == baseA && store2.target == 60 && !store2.phoneSound, "restored")
     // Edit shortcut that is the target
     store.saveShortcut(1, name: "Medium+", celsius: 62)
     check(store.target == 62 && store.shortcuts[1].name == "Medium+", "edit moves target")
     // Drag
     store.dragTarget(to: 70.4); store.endDrag(); check(store.target == 70, "drag snaps")
+    // Old demo base with a non-UUID id is dropped when not in demo mode
+    let d2 = UserDefaults(suiteName: "old-\(UUID())")!
+    d2.set(#"{"base":{"id":"4F2A","name":"Base 4F2A"},"target":60,"phoneSound":true,"baseSound":true,"shortcuts":[],"unit":"celsius","keepAwake":true,"lowBatteryLimit":20}"#.data(using: .utf8), forKey: "indstillinger")
+    let reopened = ThermoStore(link: FakeLink(), phone: FakePhone(), notifier: FakeNotifier(), defaults: d2, history: History())
+    check(reopened.savedBase == nil && !reopened.demoMode && reopened.target == 60, "leftover demo base dropped, target kept")
     store.forgetBase(); check(store.savedBase == nil && store.target == nil && store.route == .setup, "forget")
 }
 print(failures == 0 ? "ALL OK" : "\(failures) failures")
