@@ -1,0 +1,89 @@
+import UserNotifications
+
+/// Local notifications: the alarm when the app is in the background, and battery warnings.
+/// A notification plays its sound once, so the alarm is posted again every 30 s
+/// (up to 10 times) until it is stopped.
+@MainActor
+final class Notifier: NSObject, Notifying, UNUserNotificationCenterDelegate {
+    private let center = UNUserNotificationCenter.current()
+    private static let repeats = 10
+    private var alarmIDs: [String] { (0..<Self.repeats).map { "alarm-\($0)" } }
+
+    /// Tapping the alarm notification opens the app and stops the sound.
+    var onAlarmTapped: (@MainActor () -> Void)?
+
+    override init() {
+        super.init()
+        center.delegate = self
+    }
+
+    func currentPermission(_ done: @escaping (NotificationPermission) -> Void) {
+        center.getNotificationSettings { settings in
+            let p = Self.map(settings.authorizationStatus)
+            DispatchQueue.main.async { done(p) }
+        }
+    }
+
+    func requestPermission(_ done: @escaping (NotificationPermission) -> Void) {
+        center.requestAuthorization(options: [.alert, .sound]) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.currentPermission(done) }
+            }
+        }
+    }
+
+    nonisolated private static func map(_ s: UNAuthorizationStatus) -> NotificationPermission {
+        switch s {
+        case .notDetermined: return .notDetermined
+        case .denied: return .denied
+        default: return .allowed
+        }
+    }
+
+    func postAlarm(title: String, withSound: Bool) {
+        cancelAlarm()
+        let count = withSound ? Self.repeats : 1
+        for i in 0..<count {
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.threadIdentifier = "alarm"
+            content.interruptionLevel = .timeSensitive
+            content.sound = withSound
+                ? UNNotificationSound(named: UNNotificationSoundName("alarm-besked.wav"))
+                : nil
+            let trigger = i == 0 ? nil : UNTimeIntervalNotificationTrigger(timeInterval: Double(i) * 30, repeats: false)
+            center.add(UNNotificationRequest(identifier: "alarm-\(i)", content: content, trigger: trigger))
+        }
+    }
+
+    func cancelAlarm() {
+        center.removePendingNotificationRequests(withIdentifiers: alarmIDs)
+        center.removeDeliveredNotifications(withIdentifiers: alarmIDs)
+    }
+
+    func postInfo(id: String, title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+    }
+
+    // While the app is open, the alarm card replaces the alarm notification.
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification,
+                                            withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        let isAlarm = notification.request.identifier.hasPrefix("alarm")
+        completionHandler(isAlarm ? [] : [.banner, .list, .sound])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping () -> Void) {
+        let isAlarm = response.notification.request.identifier.hasPrefix("alarm")
+        DispatchQueue.main.async {
+            if isAlarm { MainActor.assumeIsolated { self.onAlarmTapped?() } }
+            completionHandler()
+        }
+    }
+}
