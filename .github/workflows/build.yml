@@ -1,0 +1,38 @@
+name: Byg app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Installer XcodeGen
+        run: brew install xcodegen
+
+      - name: Lav Xcode-projektet
+        run: xcodegen generate
+
+      - name: Byg til iPhone (usigneret)
+        run: |
+          xcodebuild -project Madtermometer.xcodeproj -scheme Madtermometer \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+          test -d build/Build/Products/Release-iphoneos/Madtermometer.app
+
+      - name: Pak som IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/Madtermometer.app Payload/
+          zip -qry Madtermometer.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Madtermometer-ipa
+          path: Madtermometer.ipa
