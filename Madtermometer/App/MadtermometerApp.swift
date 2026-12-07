@@ -39,6 +39,7 @@ struct MadtermometerApp: App {
         }
         .onChange(of: scenePhase) { _, phase in
             model.store.setActive(phase == .active)
+            if phase != .active { DiagnosticsLog.shared.flush() }
         }
     }
 }

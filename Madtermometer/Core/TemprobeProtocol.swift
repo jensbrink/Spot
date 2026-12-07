@@ -114,20 +114,49 @@ enum Temprobe {
     }
 }
 
-/// Recent Bluetooth events, readable in Settings for troubleshooting on the phone.
+/// Recent Bluetooth and alarm events, readable in Settings for troubleshooting.
+/// Saved to a file, so it survives when iOS closes the app in the background.
 @MainActor
 final class DiagnosticsLog {
     static let shared = DiagnosticsLog()
+    static let maxLines = 2000
+
     private(set) var lines: [String] = []
+    private let url: URL?
+    private var dirty = false
+    private var saveTask: Task<Void, Never>?
     private let formatter: DateFormatter = {
         let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss.SSS"
+        f.dateFormat = "dd.MM HH:mm:ss.SSS"
         return f
     }()
 
+    init(url: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("bluetooth-log.txt")) {
+        self.url = url
+        if let url, let text = try? String(contentsOf: url, encoding: .utf8) {
+            lines = text.split(separator: "\n").map(String.init).suffix(Self.maxLines)
+        }
+    }
+
     func add(_ text: String) {
         lines.append("\(formatter.string(from: Date()))  \(text)")
-        if lines.count > 400 { lines.removeFirst(lines.count - 400) }
+        if lines.count > Self.maxLines { lines.removeFirst(lines.count - Self.maxLines) }
+        dirty = true
+        guard saveTask == nil else { return }
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            self?.saveTask = nil
+            self?.flush()
+        }
+    }
+
+    /// Writes pending lines now (also called when the app goes to the background).
+    func flush() {
+        guard dirty, let url else { return }
+        dirty = false
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? text.write(to: url, atomically: true, encoding: .utf8)
     }
 
     var text: String { lines.joined(separator: "\n") }

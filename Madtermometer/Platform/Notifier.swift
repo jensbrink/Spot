@@ -61,20 +61,27 @@ final class Notifier: NSObject, Notifying, UNUserNotificationCenterDelegate {
         center.removeDeliveredNotifications(withIdentifiers: alarmIDs)
     }
 
-    func postInfo(id: String, title: String, body: String) {
+    func postInfo(id: String, title: String, body: String, after: TimeInterval) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         content.sound = .default
-        center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+        let trigger = after > 0 ? UNTimeIntervalNotificationTrigger(timeInterval: after, repeats: false) : nil
+        center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
     }
 
-    // While the app is open, the alarm card replaces the alarm notification.
+    func cancelInfo(id: String) {
+        center.removePendingNotificationRequests(withIdentifiers: [id])
+        center.removeDeliveredNotifications(withIdentifiers: [id])
+    }
+
+    // While the app is open, the screen already shows the alarm and a lost connection.
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        let isAlarm = notification.request.identifier.hasPrefix("alarm")
-        completionHandler(isAlarm ? [] : [.banner, .list, .sound])
+        let id = notification.request.identifier
+        let shownOnScreen = id.hasPrefix("alarm") || id == "forbindelse"
+        completionHandler(shownOnScreen ? [] : [.banner, .list, .sound])
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,

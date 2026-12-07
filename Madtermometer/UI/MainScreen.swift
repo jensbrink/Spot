@@ -35,6 +35,8 @@ struct MainScreen: View {
         .overlay { AlarmCard(store: store) }
         .overlay { EditShortcutSheet(store: store, editing: $editing) }
         .onChange(of: store.pill) { _, new in if let new { lastPill = new } }
+        // A small "no" when the target can't change without contact.
+        .sensoryFeedback(.warning, trigger: store.refusals)
     }
 
     // MARK: Top bar
@@ -127,7 +129,9 @@ struct MainScreen: View {
                 ShortcutButton(label: store.unit.label(sc.celsius), name: sc.name,
                                selected: store.selectedShortcutIndex == i,
                                onTap: { store.tapShortcut(i) },
-                               onLongPress: { editing = i })
+                               onLongPress: {
+                                   if store.canEditShortcut(i) { editing = i } else { store.refuseTargetChange() }
+                               })
             }
         }
     }

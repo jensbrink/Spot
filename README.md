@@ -2,7 +2,7 @@
 
 A SwiftUI app (iOS 17+) built from the design package "madtermometer-til-udvikleren". The UI is in Danish, as designed.
 
-The app talks to the **Temprobe BBQB1 base** over Bluetooth, using the protocol the Bluetooth developer documented (`Core/TemprobeProtocol.swift`). Settings → *Fejlsøgning* has **Demo uden base**, a simulated base for trying the app without the thermometer, and a **Bluetooth-log** you can share when something doesn't work.
+The app talks to the **Temprobe BBQB1 base** over Bluetooth, using the protocol the Bluetooth developer documented (`Core/TemprobeProtocol.swift`). Settings → *Fejlsøgning* has **Demo uden base**, a simulated base for trying the app without the thermometer, and a **Bluetooth-log** you can share when something doesn't work. The log keeps the last 2,000 events on the phone, including alarms and when the app goes to the background.
 
 ## Install on your iPhone without a Mac
 
@@ -32,12 +32,21 @@ If the build fails in step 2, the log shows the line. Send it to me and I'll fix
 
 ## Decisions made where the design left gaps
 
-- **The target moves only when you grab the ring.** Without a target, you pull a new one out from the middle of the form. Taps do nothing.
+- **The target moves only when you mean it.** Hold the ring for 0.5 s: it lifts with a haptic tap and then follows your finger, with a tick per degree. Moving more than ~10 pt, or letting go before the unlock, leaves it alone, and the ring springs back. Without a target, the same hold in the middle of the form pulls one out. The first few taps show a hint.
 - **Settings:** a small gear next to Ambient.
 - **Low battery** is also shown on the main screen (red, top right) and as one notification per crossing.
 - **Notification permission** is asked for when the first target is set. If it's denied, the pill says so.
 - **Base receipt:** the base icon is dimmed until the base confirms the target.
-- **Connected without a usable value** looks like "Forbinder". After 5 s: "Ingen måling fra sonden. Tag den ud af laderen".
+- **Without data** (from the last reading):
+  - after 5 s: grey and still, with "Sidst målt 19.12".
+  - after 20 s: one line saying who can still alert you: "Basen bipper ved 60°, hvis den er tændt", "Telefonen kan ikke give besked uden forbindelse" or "Basen bipper måske stadig".
+  - after 15 min: the plain search state, with the target kept. When the base returns, at any time, the app goes straight back in.
+  - Connected but with no probe values: "Ingen måling fra sonden. Tag den ud af laderen" after 8 s.
+- **The target can't change without contact,** so the base always holds what the app shows. Trying gives a short pill and a haptic "no".
+- **Connection lost in the background:** after 30 s, one notification saying who can still alert you. It's cancelled if the base comes back.
+- **State per base:** target, base sound and history are saved per base. Shortcuts, units and other settings are shared. Demo mode has its own state, so switching loses nothing. "Glem base" deletes only that base's data.
+- **Graph:** a long hold chooses 30 min, 1, 3 or 6 hours (1 hour is standard). Long windows are thinned to about one point per screen point.
+- **Saved data has a version number** (now 2). Data from the first builds was converted automatically.
 - **°F** runs through the whole app. The target snaps to whole degrees in the chosen unit.
 - **Reduce motion:** the form stands still, the search rings become static.
 - **Dark mode:** not drawn, so the app always runs light.

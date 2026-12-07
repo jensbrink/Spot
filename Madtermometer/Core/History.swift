@@ -43,11 +43,13 @@ struct History: Codable {
     }
 
     /// Points inside the window, split into runs wherever there is a gap.
+    /// The point just before the window is included, so a line runs to the left edge.
     func segments(from start: Date, to end: Date) -> [[Reading]] {
         var result: [[Reading]] = []
         var run: [Reading] = []
         var prev: Reading?
-        for p in points where p.time >= start && p.time <= end {
+        let first = max(0, (points.firstIndex { $0.time >= start } ?? points.count) - 1)
+        for p in points[first...] where p.time <= end {
             if let q = prev, p.time.timeIntervalSince(q.time) > Self.gap {
                 if !run.isEmpty { result.append(run) }
                 run = []
@@ -60,22 +62,25 @@ struct History: Codable {
     }
 }
 
-/// Saves the history to disk so it survives a restart of the app.
-enum HistoryStore {
-    static var url: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("historik.json")
-    }
-
-    static func load() -> History {
-        guard let data = try? Data(contentsOf: url),
-              let h = try? JSONDecoder().decode(History.self, from: data) else { return History() }
-        return h
-    }
-
-    static func save(_ h: History) {
-        guard let data = try? JSONEncoder().encode(h) else { return }
-        try? data.write(to: url, options: .atomic)
+extension Array where Element == Reading {
+    /// At most `count` points: the average of each equal time slice.
+    /// Keeps a 6-hour graph (about 10,000 readings) light to draw.
+    func thinned(to count: Int) -> [Reading] {
+        guard self.count > count, count > 1, let a = first, let b = last else { return self }
+        let span = b.time.timeIntervalSince(a.time)
+        guard span > 0 else { return [b] }
+        var buckets = [[Reading]](repeating: [], count: count)
+        for r in self {
+            let i = Swift.min(count - 1, Int(r.time.timeIntervalSince(a.time) / span * Double(count)))
+            buckets[i].append(r)
+        }
+        var out = buckets.compactMap { bucket -> Reading? in
+            guard let last = bucket.last else { return nil }
+            let avg = bucket.map(\.internalC).reduce(0, +) / Double(bucket.count)
+            return Reading(time: last.time, internalC: avg, ambientC: last.ambientC)
+        }
+        // Always end on the true newest value.
+        out[out.count - 1] = b
+        return out
     }
 }

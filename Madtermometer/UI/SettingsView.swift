@@ -10,7 +10,6 @@ struct SettingsView: View {
     @State private var confirmForget = false
     @State private var resetDone = false
     @State private var resetTask: Task<Void, Never>?
-    @State private var pendingDemo: Bool?
     @State private var showLog = false
     @Environment(\.openURL) private var openURL
 
@@ -42,7 +41,6 @@ struct SettingsView: View {
         .background(Color.bg.ignoresSafeArea())
         .overlay(alignment: .leading) { edgeSwipe }
         .overlay { forgetSheet }
-        .overlay { demoSheet }
         .sheet(isPresented: $showLog) { BluetoothLogView() }
     }
 
@@ -278,55 +276,14 @@ struct SettingsView: View {
                         .foregroundStyle(Color.inkSecondary)
                 }
                 Spacer()
-                DesignSwitch(isOn: Binding(get: { store.demoMode }, set: { on in
-                    if store.savedBase == nil { store.setDemoMode(on) } else { pendingDemo = on }
-                }), label: "Demo uden base")
+                // Each mode keeps its own base, target and history, so switching loses nothing.
+                DesignSwitch(isOn: Binding(get: { store.demoMode }, set: { store.setDemoMode($0) }),
+                             label: "Demo uden base")
             }
             row(divider: false) {
                 Text("Bluetooth-log").font(.sora(15)).foregroundStyle(Color.ink)
                 Spacer()
                 QuietButton(title: "Vis") { showLog = true }
-            }
-        }
-    }
-
-    private var demoSheet: some View {
-        BottomSheet(isPresented: pendingDemo != nil, topPadding: 28, onDismiss: { pendingDemo = nil }) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(pendingDemo == true ? "Skift til demo?" : "Brug den rigtige base?")
-                    .font(.sora(22, .semibold))
-                    .foregroundStyle(Color.ink)
-                Text("Appen glemmer \(store.savedBase?.name ?? "basen"), og du vælger en base igen. Historikken bliver slettet.")
-                    .font(.sora(15))
-                    .lineSpacing(22 - 15 * 1.26)
-                    .foregroundStyle(Color.inkSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 12) {
-                    Button { pendingDemo = nil } label: {
-                        Text("Annullér")
-                            .font(.sora(15, .semibold))
-                            .foregroundStyle(Color.ink)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 54)
-                            .background(Capsule().fill(Color.quiet))
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(PressStyle())
-                    Button {
-                        if let on = pendingDemo { store.setDemoMode(on) }
-                        pendingDemo = nil
-                    } label: {
-                        Text("Skift")
-                            .font(.sora(15, .semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 54)
-                            .background(Capsule().fill(Color.ink))
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(PressStyle())
-                }
-                .padding(.top, 12)
             }
         }
     }
@@ -361,7 +318,7 @@ struct SettingsView: View {
                 Text("Glem \(store.savedBase?.name ?? "basen")?")
                     .font(.sora(22, .semibold))
                     .foregroundStyle(Color.ink)
-                Text("Appen holder op med at forbinde til basen, og dit mål slettes. Du vælger en base igen, næste gang du vil måle.")
+                Text("Appen holder op med at forbinde til basen, og dens mål og historik slettes. Du vælger en base igen, næste gang du vil måle.")
                     .font(.sora(15))
                     .lineSpacing(22 - 15 * 1.26)
                     .foregroundStyle(Color.inkSecondary)

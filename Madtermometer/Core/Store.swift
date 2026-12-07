@@ -20,14 +20,16 @@ protocol Notifying: AnyObject {
     /// Posts the alarm. With sound it repeats every 30 s until cancelled.
     func postAlarm(title: String, withSound: Bool)
     func cancelAlarm()
-    func postInfo(id: String, title: String, body: String)
+    /// An ordinary notification, now or after a delay. Same id replaces.
+    func postInfo(id: String, title: String, body: String, after: TimeInterval)
+    func cancelInfo(id: String)
 }
 
 // MARK: - Screen state
 
-/// The states of the main screen (description section 3).
+/// The states of the main screen.
 enum ScreenPhase: Equatable {
-    case searching, connecting, live, frozen, stale, bluetoothOff, noPermission
+    case searching, connecting, live, stale, bluetoothOff, noPermission
 }
 
 enum AlarmPhase: Equatable { case idle, ringing, stopped }
@@ -43,9 +45,16 @@ struct Pill: Equatable {
 }
 
 enum Timing {
-    static let freezeAfter: TimeInterval = 5
-    static let greyAfter: TimeInterval = 20
-    static let forgetAfter: TimeInterval = 600
+    /// No reading for this long: grey and still.
+    static let staleAfter: TimeInterval = 5
+    /// Then a line about who can still give an alarm.
+    static let noticeAfter: TimeInterval = 20
+    /// Then the plain search state. The target stays.
+    static let forgetAfter: TimeInterval = 15 * 60
+    /// Connected but the probe sends nothing usable (e.g. in its charger).
+    static let probeSilentAfter: TimeInterval = 8
+    /// Background notification when the base has been gone this long.
+    static let lostNotificationAfter: TimeInterval = 30
     static let searchText1: TimeInterval = 3
     static let searchText2: TimeInterval = 15
     static let pill: TimeInterval = 2.6
@@ -57,43 +66,37 @@ final class ThermoStore {
     @ObservationIgnored let link: BaseLink
     @ObservationIgnored let phone: PhoneAlarm
     @ObservationIgnored let notifier: Notifying
-    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let storage: Storage
 
-    // Saved between launches
-    private(set) var savedBase: SavedBase?
-    private(set) var target: Double?
-    private(set) var phoneSound = true
-    private(set) var baseSound = true
-    private(set) var shortcuts = Shortcut.defaults
-    var unit: TempUnit = .celsius { didSet { persist(); if !restoring { syncBase() } } }
-    var keepAwake = true { didSet { persist() } }
-    var lowBatteryLimit = 20 { didSet { persist(); checkBatteries() } }
+    /// Everything saved. Written to disk on every change, except mid-drag.
+    private(set) var state: SavedState {
+        didSet { if !dragging { storage.save(state) } }
+    }
+    /// History of the active base.
+    private(set) var history: History
 
     // Live
     private(set) var bluetooth: BluetoothAvailability = .unknown
     private(set) var linkPhase: LinkPhase = .idle
     private(set) var latest: Reading?
-    /// The latest value came from before the app was restarted.
-    private(set) var latestIsFromEarlier = false
     private(set) var batteries = Batteries()
     private(set) var firmware: String?
     private(set) var targetAcknowledged = false
-    private(set) var history: History
     private(set) var alarm: AlarmPhase = .idle
     private(set) var pill: Pill?
     private(set) var notificationPermission: NotificationPermission = .notDetermined
     private(set) var dragging = false
-    /// Demo: a simulated base instead of the real one.
-    private(set) var demoMode = false
-    @ObservationIgnored var demoSwitcher: ((Bool) -> Void)?
-    @ObservationIgnored private var lastSent: BaseAlarmSetting?
+    /// Counts refused target changes, so the screen can give a haptic "no".
+    private(set) var refusals = 0
 
     // Derived each tick
     private(set) var phase: ScreenPhase = .searching
     /// 0: no text, 1: "Søger efter basen", 2: "Søger stadig…"
     private(set) var searchStage = 0
     /// Connected, but no usable value for a while.
-    private(set) var waitingForValidReading = false
+    private(set) var probeSilent = false
+    /// One line about the situation: probe silent, or who can still alarm.
+    private(set) var notice: String?
 
     // First start
     private(set) var inSetup = false
@@ -105,9 +108,17 @@ final class ThermoStore {
     @ObservationIgnored private var discovering = false
     @ObservationIgnored private var setupConnectStarted = Date.distantPast
 
+    @ObservationIgnored var demoSwitcher: ((Bool) -> Void)?
     @ObservationIgnored private(set) var appActive = true
     @ObservationIgnored private var phaseSince = Date()
     @ObservationIgnored private var connectedSince: Date?
+    /// When usable data last arrived (or the app started without any).
+    @ObservationIgnored private var dataSince = Date()
+    /// `latest` came from the base in this session, not from saved history.
+    @ObservationIgnored private var latestFromLink = false
+    @ObservationIgnored private var lastSent: BaseAlarmSetting?
+    /// "Stop lyd" was pressed without contact; the base gets it on reconnect.
+    @ObservationIgnored private var baseStopPending = false
     @ObservationIgnored private var pillTask: Task<Void, Never>?
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var lastHistorySave = Date()
@@ -115,18 +126,17 @@ final class ThermoStore {
     /// Breathing playback rate goal (1 = 3.4 s), read by the form every frame.
     @ObservationIgnored private(set) var breathRate: Double = 1
 
-    init(link: BaseLink, phone: PhoneAlarm, notifier: Notifying,
-         defaults: UserDefaults = .standard, history: History? = nil) {
+    private static let lostID = "forbindelse"
+
+    init(link: BaseLink, phone: PhoneAlarm, notifier: Notifying, storage: Storage = .standard) {
         self.link = link
         self.phone = phone
         self.notifier = notifier
-        self.defaults = defaults
-        self.history = history ?? HistoryStore.load()
-        restore()
-        if let last = self.history.last, Date().timeIntervalSince(last.time) < Timing.forgetAfter {
-            latest = last
-            latestIsFromEarlier = true
-        }
+        self.storage = storage
+        let s = storage.loadState()
+        state = s
+        history = s.activeBaseID.map(storage.loadHistory) ?? History()
+        restoreRecentReading()
         link.onEvent = { [weak self] event in self?.handle(event) }
     }
 
@@ -138,7 +148,7 @@ final class ThermoStore {
             // Even without a recorded permission, activating shows the dialog or the denied state.
             link.activate()
         }
-        updatePhase(now: Date())
+        refresh()
         refreshNotificationPermission()
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -150,11 +160,52 @@ final class ThermoStore {
     var route: Route { savedBase == nil || inSetup ? .setup : .main }
     enum Route { case setup, main }
 
+    // MARK: - Saved values
+
+    private var activeRecord: BaseRecord? { state.activeBaseID.flatMap { state.bases[$0] } }
+
+    var savedBase: SavedBase? {
+        guard let id = state.activeBaseID, let r = state.bases[id] else { return nil }
+        return SavedBase(id: id, name: r.name)
+    }
+
+    var target: Double? { activeRecord?.target }
+    var baseSound: Bool { activeRecord?.baseSound ?? true }
+    var phoneSound: Bool { state.phoneSound }
+    var shortcuts: [Shortcut] { state.shortcuts }
+    var demoMode: Bool { state.demo }
+
+    var unit: TempUnit {
+        get { state.unit }
+        set { state.unit = newValue; syncBase() }
+    }
+
+    var keepAwake: Bool {
+        get { state.keepAwake }
+        set { state.keepAwake = newValue }
+    }
+
+    var lowBatteryLimit: Int {
+        get { state.lowBatteryLimit }
+        set { state.lowBatteryLimit = newValue; checkBatteries() }
+    }
+
+    var chartWindow: TimeInterval {
+        get { state.chartWindow }
+        set { state.chartWindow = newValue }
+    }
+
+    private func updateActiveRecord(_ change: (inout BaseRecord) -> Void) {
+        guard let id = state.activeBaseID, var r = state.bases[id] else { return }
+        change(&r)
+        state.bases[id] = r
+    }
+
     // MARK: - Derived values for the screens
 
     /// Target reached: red form, white number and ring.
     var targetReached: Bool {
-        guard let t = target, let r = latest, phase == .live || phase == .frozen else { return false }
+        guard let t = target, let r = latest, phase == .live else { return false }
         return reached(r.internalC, t)
     }
 
@@ -168,12 +219,10 @@ final class ThermoStore {
     /// so small wobbles around the target don't start it again.
     static let rearmMargin = 1.0
 
-    var showsValue: Bool { [.live, .frozen, .stale].contains(phase) }
+    var showsValue: Bool { phase == .live || phase == .stale }
 
     var ambientText: String {
-        if (phase == .live || phase == .frozen), let a = latest?.ambientC {
-            return "Ambient \(unit.label(a))"
-        }
+        if phase == .live, let a = latest?.ambientC { return "Ambient \(unit.label(a))" }
         return "Ambient –"
     }
 
@@ -220,33 +269,51 @@ final class ThermoStore {
 
     // MARK: - Target
 
+    /// The target only changes with contact, so the base always holds what the app shows.
+    var canChangeTarget: Bool { savedBase != nil && linkPhase == .connected }
+
+    func refuseTargetChange() {
+        refusals += 1
+        showPill("Målet kan ikke ændres uden forbindelse til basen")
+    }
+
+    /// The shortcut that is the current target can't be edited without contact.
+    func canEditShortcut(_ i: Int) -> Bool { selectedShortcutIndex != i || canChangeTarget }
+
     func tapShortcut(_ i: Int) {
         guard shortcuts.indices.contains(i) else { return }
         if selectedShortcutIndex == i {
             setTarget(nil)
-        } else {
-            setTarget(shortcuts[i].celsius)
+        } else if setTarget(shortcuts[i].celsius) {
             showPill(summary(shortcuts[i].celsius))
             warnIfNotificationsOff()
         }
     }
 
+    /// Start of a deliberate drag on the ring. Returns false (and says why) without contact.
+    func beginTargetDrag() -> Bool {
+        guard canChangeTarget else {
+            refuseTargetChange()
+            return false
+        }
+        if alarm == .ringing { silencePhoneAndNotifications() }
+        alarm = .idle
+        dragging = true
+        return true
+    }
+
     /// Called continuously while the user drags the ring.
     func dragTarget(to c: Double) {
+        guard dragging else { return }
         let v = min(100, max(0, unit.snap(c)))
-        if !dragging {
-            dragging = true
-            if alarm == .ringing { silencePhoneAndNotifications() }
-            alarm = .idle
-        }
-        if target != v { target = v }
+        if target != v { updateActiveRecord { $0.target = v } }
     }
 
     func endDrag() {
         guard dragging else { return }
         dragging = false
         alarm = .idle
-        persist()
+        storage.save(state)
         syncBase()
         if let t = target {
             showPill(summary(t))
@@ -255,18 +322,22 @@ final class ThermoStore {
         evaluateAlarm()
     }
 
-    func setTarget(_ c: Double?) {
+    @discardableResult
+    func setTarget(_ c: Double?) -> Bool {
+        guard canChangeTarget else {
+            refuseTargetChange()
+            return false
+        }
         if alarm == .ringing { silencePhoneAndNotifications() }
         alarm = .idle
-        target = c.map { min(100, max(0, $0)) }
-        persist()
+        updateActiveRecord { $0.target = c.map { min(100, max(0, $0)) } }
         syncBase()
         evaluateAlarm()
+        return true
     }
 
     func togglePhoneSound() {
-        phoneSound.toggle()
-        persist()
+        state.phoneSound.toggle()
         if !phoneSound, phone.isRinging { phone.stopRinging() }
         if phoneSound, alarm == .ringing, appActive { phone.startRinging() }
         guard let t = target else { return }
@@ -275,8 +346,12 @@ final class ThermoStore {
     }
 
     func toggleBaseSound() {
-        baseSound.toggle()
-        persist()
+        // Changes what the base holds, so it needs contact while a target is set.
+        guard canChangeTarget || target == nil else {
+            refuseTargetChange()
+            return
+        }
+        updateActiveRecord { $0.baseSound.toggle() }
         if !baseSound, alarm == .ringing { link.stopBeep() }
         syncBase()
         guard let t = target else { return }
@@ -287,22 +362,21 @@ final class ThermoStore {
         guard shortcuts.indices.contains(i) else { return }
         let wasTarget = selectedShortcutIndex == i
         let trimmed = name.trimmingCharacters(in: .whitespaces)
-        shortcuts[i].name = trimmed.isEmpty ? shortcuts[i].name : String(trimmed.prefix(14))
-        shortcuts[i].celsius = min(100, max(0, celsius))
-        persist()
-        if wasTarget { setTarget(shortcuts[i].celsius) }
+        var s = state.shortcuts[i]
+        if !trimmed.isEmpty { s.name = String(trimmed.prefix(14)) }
+        s.celsius = min(100, max(0, celsius))
+        state.shortcuts[i] = s
+        if wasTarget { setTarget(s.celsius) }
     }
 
     func resetShortcuts() {
-        shortcuts = Shortcut.defaults
-        persist()
+        state.shortcuts = Shortcut.defaults
     }
 
     // MARK: - Alarm
 
     private func evaluateAlarm() {
-        guard let t = target, !dragging, let r = latest, phase == .live || phase == .frozen,
-              !latestIsFromEarlier else { return }
+        guard let t = target, !dragging, let r = latest, phase == .live else { return }
         if reached(r.internalC, t) {
             if alarm == .idle { ring() }
         } else if r.internalC < t - Self.rearmMargin, alarm == .stopped {
@@ -315,6 +389,7 @@ final class ThermoStore {
 
     private func ring() {
         alarm = .ringing
+        DiagnosticsLog.shared.add("Alarm: målet er nået (\(appActive ? "appen er åben" : "i baggrunden"))")
         if phoneSound { phone.startRinging() }
         if !appActive {
             notifier.postAlarm(title: alarmTitle, withSound: phoneSound && !phone.isRinging)
@@ -325,11 +400,17 @@ final class ThermoStore {
     func stopAlarm() {
         guard alarm == .ringing else { return }
         alarm = .stopped
+        DiagnosticsLog.shared.add("Alarm stoppet\(linkPhase == .connected ? "" : " uden forbindelse")")
         silencePhoneAndNotifications()
-        link.stopBeep()
+        if linkPhase == .connected {
+            link.stopBeep()
+        } else {
+            baseStopPending = baseSound
+        }
         // The base repeats its alarm every few minutes while above the target.
         // Take the target off the base until the alarm is re-armed.
         syncBase()
+        refresh()
     }
 
     private func silencePhoneAndNotifications() {
@@ -341,6 +422,7 @@ final class ThermoStore {
 
     func setActive(_ active: Bool) {
         appActive = active
+        DiagnosticsLog.shared.add(active ? "Appen er åben" : "Appen er i baggrunden")
         if active {
             notifier.cancelAlarm()
             if alarm == .ringing, phoneSound, !phone.isRinging { phone.startRinging() }
@@ -350,7 +432,7 @@ final class ThermoStore {
             if alarm == .ringing {
                 notifier.postAlarm(title: alarmTitle, withSound: phoneSound && !phone.isRinging)
             }
-            HistoryStore.save(history)
+            saveHistory()
         }
     }
 
@@ -393,7 +475,7 @@ final class ThermoStore {
             bluetooth = a
             if inSetup { setupAvailabilityChanged() }
             else if a == .poweredOn, let base = savedBase { link.connect(to: base.id) }
-            updatePhase(now: Date())
+            refresh()
 
         case .discovered(let list):
             guard inSetup, setupStep == .searching else { return }
@@ -412,24 +494,33 @@ final class ThermoStore {
             linkPhase = p
             if p == .connected {
                 connectedSince = Date()
-                if !wasConnected { syncBase(force: true) }
+                notifier.cancelInfo(id: Self.lostID)
+                if !wasConnected {
+                    syncBase(force: true)
+                    if baseStopPending {
+                        link.stopBeep()
+                        baseStopPending = false
+                    }
+                }
             } else {
                 connectedSince = nil
                 targetAcknowledged = false
+                if wasConnected, p == .searching { scheduleLostNotification() }
             }
             if inSetup, setupStep == .connecting, p == .incompatible, let id = selectedBaseID {
                 failedBaseIDs.insert(id)
                 setupStep = .failed
             }
-            updatePhase(now: Date())
+            refresh()
 
         case .reading(let r, let valid):
             guard valid else { return }
             latest = r
-            latestIsFromEarlier = false
+            latestFromLink = true
+            dataSince = Date()
             history.append(r)
             breathRate = Breath.playbackRate(risePerMinute: history.risePerMinute(now: r.time))
-            updatePhase(now: Date())
+            refresh()
             if inSetup, setupStep == .connecting { finishSetupSoon() }
             evaluateAlarm()
 
@@ -444,6 +535,7 @@ final class ThermoStore {
             targetAcknowledged = true
 
         case .buttonPressed:
+            baseStopPending = false
             if alarm == .ringing {
                 stopAlarm()
             } else if alarm == .idle, baseSound, let t = target, let r = latest, r.internalC >= t - Self.rearmMargin {
@@ -470,6 +562,20 @@ final class ThermoStore {
         link.send(s)
     }
 
+    /// "Who can still alarm" in one sentence, for the screen and the notification.
+    private var outageText: String {
+        if baseStopPending { return "Basen bipper måske stadig" }
+        if let t = wantedBaseSetting.targetC { return "Basen bipper ved \(unit.label(t)), hvis den er tændt" }
+        return "Telefonen kan ikke give besked uden forbindelse"
+    }
+
+    private func scheduleLostNotification() {
+        guard target != nil, savedBase != nil else { return }
+        DiagnosticsLog.shared.add("Forbindelsen er tabt; besked om 30 s, hvis den ikke kommer igen")
+        notifier.postInfo(id: Self.lostID, title: "Forbindelsen til basen er tabt",
+                          body: outageText + ".", after: Timing.lostNotificationAfter)
+    }
+
     private func checkBatteries() {
         for (key, level, name) in [("probe", batteries.probe, "sonden"), ("base", batteries.base, "basen")] {
             guard let level else { continue }
@@ -477,7 +583,7 @@ final class ThermoStore {
                 if !batteryWarned.contains(key) {
                     batteryWarned.insert(key)
                     notifier.postInfo(id: "battery-\(key)", title: "Lavt batteri i \(name)",
-                                      body: "Der er \(level) % tilbage.")
+                                      body: "Der er \(level) % tilbage.", after: 0)
                 }
             } else if level > lowBatteryLimit + 5 {
                 // Readings wobble a few percent; only re-arm the warning well above the limit.
@@ -490,11 +596,16 @@ final class ThermoStore {
 
     private func tick() {
         let now = Date()
-        updatePhase(now: now)
+        refresh(at: now)
         if now.timeIntervalSince(lastHistorySave) > 30 {
             lastHistorySave = now
-            HistoryStore.save(history)
+            saveHistory()
         }
+    }
+
+    private func saveHistory() {
+        guard let id = state.activeBaseID else { return }
+        storage.saveHistory(history, id)
     }
 
     func computePhase(now: Date) -> ScreenPhase {
@@ -506,35 +617,39 @@ final class ThermoStore {
         if linkPhase == .connecting { return .connecting }
         if let r = latest {
             let age = now.timeIntervalSince(r.time)
-            if latestIsFromEarlier {
-                if age < Timing.forgetAfter { return .stale }
-            } else if age < Timing.freezeAfter && linkPhase == .connected {
-                return .live
-            } else if age < Timing.greyAfter {
-                return .frozen
-            } else if age < Timing.forgetAfter {
-                return .stale
-            }
+            if age < Timing.staleAfter, latestFromLink, linkPhase == .connected { return .live }
+            if age < Timing.forgetAfter { return .stale }
         }
         // Connected without a usable value looks like connecting.
-        if linkPhase == .connected { return .connecting }
-        return .searching
+        return linkPhase == .connected ? .connecting : .searching
     }
 
-    private func updatePhase(now: Date) {
+    /// Recomputes phase, search text and notice. Runs on every tick and event.
+    func refresh(at now: Date = Date()) {
         let p = computePhase(now: now)
         if p != phase {
             phase = p
             phaseSince = now
         }
-        let inSearch = now.timeIntervalSince(phaseSince)
+        let inPhase = now.timeIntervalSince(phaseSince)
         let stage = phase != .searching ? 0
-            : inSearch >= Timing.searchText2 ? 2
-            : inSearch >= Timing.searchText1 ? 1 : 0
+            : inPhase >= Timing.searchText2 ? 2
+            : inPhase >= Timing.searchText1 ? 1 : 0
         if stage != searchStage { searchStage = stage }
-        let waiting = phase == .connecting && linkPhase == .connected
-            && (connectedSince.map { now.timeIntervalSince($0) > 5 } ?? false)
-        if waiting != waitingForValidReading { waitingForValidReading = waiting }
+
+        let quiet = now.timeIntervalSince(max(dataSince, connectedSince ?? .distantPast))
+        let silent = linkPhase == .connected && phase != .live && quiet >= Timing.probeSilentAfter
+        if silent != probeSilent { probeSilent = silent }
+
+        var text: String?
+        if silent {
+            text = "Ingen måling fra sonden. Tag den ud af laderen."
+        } else if target != nil, linkPhase != .connected,
+                  [.stale, .searching, .bluetoothOff].contains(phase),
+                  now.timeIntervalSince(dataSince) >= Timing.noticeAfter {
+            text = outageText
+        }
+        if text != notice { notice = text }
     }
 
     // MARK: - First start
@@ -594,6 +709,7 @@ final class ThermoStore {
         setupStep = .connecting
         setupConnectStarted = Date()
         latest = nil
+        history = History()
         link.connect(to: id)
     }
 
@@ -605,10 +721,25 @@ final class ThermoStore {
             guard let self, self.setupStep == .connecting,
                   let id = self.selectedBaseID,
                   let base = self.discovered.first(where: { $0.id == id }) else { return }
-            self.savedBase = SavedBase(id: base.id, name: base.name)
-            self.persist()
+            self.activate(base)
             self.setupStep = .done
         }
+    }
+
+    /// Makes a base the active one. A base the app already knows gets its
+    /// target, base sound and history back, so a cook continues where it was.
+    private func activate(_ base: DiscoveredBase) {
+        var record = state.bases[base.id] ?? BaseRecord(name: base.name)
+        record.lastUsed = Date()
+        var s = state
+        s.bases[base.id] = record
+        s.activeBaseID = base.id
+        state = s
+        var merged = storage.loadHistory(base.id)
+        for r in history.points { merged.append(r) }
+        history = merged
+        saveHistory()
+        syncBase(force: true)
     }
 
     /// "Vælg en anden"
@@ -624,79 +755,58 @@ final class ThermoStore {
     /// "Gå til termometeret"
     func finishSetup() {
         inSetup = false
-        updatePhase(now: Date())
+        refresh()
     }
 
-    /// "Glem base"
+    /// "Glem base": forgets this base and only its data.
     func forgetBase() {
+        guard let id = state.activeBaseID else { return }
         link.disconnect()
+        resetLive()
+        var s = state
+        s.bases[id] = nil
+        s.activeBaseID = nil
+        state = s
+        storage.deleteHistory(id)
+        history = History()
+    }
+
+    /// Settings → "Demo uden base". The real base and its data are kept.
+    func setDemoMode(_ on: Bool) {
+        guard on != demoMode else { return }
+        saveHistory()
+        link.disconnect()
+        resetLive()
+        state.demo = on
+        demoSwitcher?(on)
+        history = state.activeBaseID.map(storage.loadHistory) ?? History()
+        restoreRecentReading()
+        if savedBase != nil { link.activate() }
+        refresh()
+    }
+
+    private func resetLive() {
         if alarm == .ringing { silencePhoneAndNotifications() }
+        notifier.cancelInfo(id: Self.lostID)
         alarm = .idle
-        savedBase = nil
         inSetup = false
-        target = nil
         latest = nil
+        latestFromLink = false
         batteries = Batteries()
         firmware = nil
         linkPhase = .idle
         lastSent = nil
-        persist()
+        baseStopPending = false
     }
 
-    /// Settings → "Demo uden base". Forgets the base; first start follows.
-    func setDemoMode(_ on: Bool) {
-        guard on != demoMode else { return }
-        forgetBase()
-        history = History()
-        HistoryStore.save(history)
-        demoMode = on
-        persist()
-        demoSwitcher?(on)
-    }
-
-    // MARK: - Persistence
-
-    private struct Saved: Codable {
-        var base: SavedBase?
-        var target: Double?
-        var phoneSound: Bool
-        var baseSound: Bool
-        var shortcuts: [Shortcut]
-        var unit: TempUnit
-        var keepAwake: Bool
-        var lowBatteryLimit: Int
-        var demo: Bool?
-    }
-
-    @ObservationIgnored private var restoring = false
-
-    private func persist() {
-        guard !restoring else { return }
-        let s = Saved(base: savedBase, target: target, phoneSound: phoneSound, baseSound: baseSound,
-                      shortcuts: shortcuts, unit: unit, keepAwake: keepAwake, lowBatteryLimit: lowBatteryLimit,
-                      demo: demoMode)
-        if let data = try? JSONEncoder().encode(s) { defaults.set(data, forKey: "indstillinger") }
-    }
-
-    private func restore() {
-        guard let data = defaults.data(forKey: "indstillinger"),
-              let s = try? JSONDecoder().decode(Saved.self, from: data) else { return }
-        restoring = true
-        savedBase = s.base
-        target = s.target
-        phoneSound = s.phoneSound
-        baseSound = s.baseSound
-        shortcuts = s.shortcuts
-        unit = s.unit
-        keepAwake = s.keepAwake
-        lowBatteryLimit = s.lowBatteryLimit
-        demoMode = s.demo ?? false
-        // A demo base saved by an earlier version: real bases have UUID ids.
-        if !demoMode, let b = savedBase, UUID(uuidString: b.id) == nil {
-            savedBase = nil
-            history = History()
-            HistoryStore.save(history)
+    /// A reading under 15 minutes old is shown (grey) right away after launch.
+    private func restoreRecentReading() {
+        if let last = history.last, Date().timeIntervalSince(last.time) < Timing.forgetAfter {
+            latest = last
+            dataSince = last.time
+        } else {
+            dataSince = Date()
         }
-        restoring = false
+        latestFromLink = false
     }
 }

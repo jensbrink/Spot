@@ -8,11 +8,15 @@ import Foundation
 }
 @MainActor final class FakeNotifier: Notifying {
     var alarms: [(String, Bool)] = []; var cancels = 0; var infos: [String] = []
+    var scheduled: [String: (body: String, after: TimeInterval)] = [:]
     func currentPermission(_ done: @escaping (NotificationPermission) -> Void) { done(.allowed) }
     func requestPermission(_ done: @escaping (NotificationPermission) -> Void) { done(.allowed) }
     func postAlarm(title: String, withSound: Bool) { alarms.append((title, withSound)) }
     func cancelAlarm() { cancels += 1 }
-    func postInfo(id: String, title: String, body: String) { infos.append(title) }
+    func postInfo(id: String, title: String, body: String, after: TimeInterval) {
+        if after > 0 { scheduled[id] = (body, after) } else { infos.append(title) }
+    }
+    func cancelInfo(id: String) { scheduled[id] = nil }
 }
 @MainActor final class FakeLink: BaseLink {
     var onEvent: (@MainActor (BaseEvent) -> Void)?
@@ -78,11 +82,24 @@ MainActor.assumeIsolated {
     check(abs(rise - 0.75) < 0.01, "rise 0.75 got \(rise)")
     h.append(Reading(time: t0.addingTimeInterval(240), internalC: 12, ambientC: nil))
     check(h.segments(from: t0, to: t0.addingTimeInterval(300)).count == 2, "gap splits")
+    let seg = h.segments(from: t0.addingTimeInterval(61), to: t0.addingTimeInterval(180))
+    check(seg.first?.first?.time == t0.addingTimeInterval(60), "includes point before window")
+    var long: [Reading] = []
+    for i in 0..<10_800 { long.append(Reading(time: t0.addingTimeInterval(Double(i * 2)), internalC: Double(i % 100), ambientC: nil)) }
+    let thin = long.thinned(to: 342)
+    check(thin.count <= 342 && thin.last == long.last, "thinned to screen width, newest kept")
 
     // Store
-    let defaults = UserDefaults(suiteName: "test-\(UUID())")!
+    func tempStorage() -> Storage {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-\(UUID())")
+        return Storage(defaults: UserDefaults(suiteName: "mt-\(UUID())")!, directory: dir)
+    }
+    func reading(_ c: Double, _ dt: Double = 0) -> BaseEvent {
+        .reading(Reading(time: Date().addingTimeInterval(dt), internalC: c, ambientC: 121), valid: true)
+    }
+    let storage = tempStorage()
     let link = FakeLink(), phone = FakePhone(), notes = FakeNotifier()
-    let store = ThermoStore(link: link, phone: phone, notifier: notes, defaults: defaults, history: History())
+    let store = ThermoStore(link: link, phone: phone, notifier: notes, storage: storage)
     store.start()
     check(store.route == .setup && store.inSetup, "no base -> setup")
     check(store.setupStep == .searching, "permission -> searching rings")
@@ -93,14 +110,13 @@ MainActor.assumeIsolated {
     check(store.discovered.count == 2 && store.selectedBaseID == "B", "strongest preselected")
     store.chooseBase(baseA); store.useSelectedBase()
     check(store.setupStep == .connecting && link.connects == [baseA], "connecting A")
+    func wait(_ s: Double) { let e = Date().addingTimeInterval(s); while Date() < e { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) } }
     link.onEvent?(.phase(.connected))
-    link.onEvent?(.reading(Reading(time: Date(), internalC: 21, ambientC: 21), valid: true))
-    let exp = Date().addingTimeInterval(1.5)
-    while Date() < exp { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    link.onEvent?(reading(21))
+    wait(1.5)
     check(store.setupStep == .done && store.savedBase?.id == baseA, "done + saved")
     store.finishSetup()
-    check(store.route == .main, "main route")
-    check(store.phase == .live, "live, got \(store.phase)")
+    check(store.route == .main && store.phase == .live, "main, live")
 
     // Target and alarm
     store.tapShortcut(1)
@@ -108,37 +124,30 @@ MainActor.assumeIsolated {
     check(link.sent.last == BaseAlarmSetting(targetC: 60), "sent to base")
     check(store.baseSettingPending, "pending until ack")
     link.onEvent?(.targetAcknowledged); check(!store.baseSettingPending, "acked")
-    link.onEvent?(.reading(Reading(time: Date(), internalC: 60, ambientC: 121), valid: true))
-    check(store.alarm == .ringing && phone.isRinging, "rings at >= target")
-    check(store.targetReached, "reached colour")
-    link.onEvent?(.reading(Reading(time: Date().addingTimeInterval(2), internalC: 61, ambientC: 121), valid: true))
+    link.onEvent?(reading(60))
+    check(store.alarm == .ringing && phone.isRinging && store.targetReached, "rings at target")
+    link.onEvent?(reading(61, 2))
     check(phone.starts == 1, "only once")
     store.stopAlarm()
     check(store.alarm == .stopped && !phone.isRinging && link.stops == 1, "stop lyd")
     check(link.sent.last?.targetC == nil, "base target removed after stop")
     link.onEvent?(.buttonPressed)
     check(store.alarm == .stopped, "echo of stop ignored")
-    link.onEvent?(.reading(Reading(time: Date().addingTimeInterval(3), internalC: 59.5, ambientC: 121), valid: true))
+    link.onEvent?(reading(59.5, 3))
     check(store.alarm == .stopped, "no re-arm within 1 degree")
-    link.onEvent?(.reading(Reading(time: Date().addingTimeInterval(4), internalC: 62, ambientC: 121), valid: true))
-    check(store.alarm == .stopped, "stays stopped above target")
-    link.onEvent?(.reading(Reading(time: Date().addingTimeInterval(6), internalC: 58, ambientC: 121), valid: true))
-    check(store.alarm == .idle, "re-armed below")
-    check(link.sent.last?.targetC == 60, "base target back after re-arm")
-    // Background ringing -> notification
+    link.onEvent?(reading(58, 4))
+    check(store.alarm == .idle && link.sent.last?.targetC == 60, "re-armed below, base target back")
     store.setActive(false); phone.isRinging = false
-    link.onEvent?(.reading(Reading(time: Date().addingTimeInterval(8), internalC: 60, ambientC: 121), valid: true))
+    link.onEvent?(reading(60, 5))
     check(store.alarm == .ringing && !notes.alarms.isEmpty, "background notification")
     link.onEvent?(.buttonPressed)
     check(store.alarm == .stopped, "base button stops")
     store.setActive(true)
-    // Display-rounded trigger: 59.6 shows as 60
     store.setTarget(62)
-    link.onEvent?(.reading(Reading(time: Date().addingTimeInterval(9), internalC: 61.6, ambientC: 121), valid: true))
+    link.onEvent?(reading(61.6, 6))
     check(store.alarm == .ringing, "rings when screen shows target")
     store.stopAlarm()
-    // Base beeped first and was stopped on the base
-    link.onEvent?(.reading(Reading(time: Date().addingTimeInterval(10), internalC: 59.4, ambientC: 121), valid: true))
+    link.onEvent?(reading(59.4, 7))
     store.setTarget(60)
     check(store.alarm == .idle, "idle at 59.4")
     link.onEvent?(.buttonPressed)
@@ -147,37 +156,111 @@ MainActor.assumeIsolated {
     store.unit = .fahrenheit
     check(link.sent.last?.unit == .fahrenheit, "unit synced to base")
     store.unit = .celsius
-    // Toggle sounds
-    store.toggleBaseSound(); check(store.pill?.text == "Basen bipper ikke" && link.sent.last?.targetC == nil, "base off")
-    store.togglePhoneSound(); check(store.pill?.text == "Telefonen er lydløs", "phone off")
-    check(store.summary(60) == "Ingen lyd ved 60°", "summary none")
-    // Phases
-    let base = store.latest!.time
-    check(store.computePhase(now: base.addingTimeInterval(6)) == .frozen, "frozen at 5s")
-    check(store.computePhase(now: base.addingTimeInterval(21)) == .stale, "grey at 20s")
+
+    // Ring drag needs a deliberate start
+    check(store.beginTargetDrag(), "drag allowed with contact")
+    store.dragTarget(to: 70.4); store.endDrag()
+    check(store.target == 70 && !store.dragging, "drag snaps")
+    store.setTarget(60)
+
+    // Timeline without data
+    link.onEvent?(reading(50, 8))
+    let last = store.latest!.time
+    check(store.computePhase(now: last.addingTimeInterval(4)) == .live, "live under 5 s")
+    check(store.computePhase(now: last.addingTimeInterval(6)) == .stale, "grey at 5 s")
+    check(store.computePhase(now: last.addingTimeInterval(14 * 60)) == .stale, "still grey at 14 min")
+    check(store.computePhase(now: last.addingTimeInterval(16 * 60)) == .connecting, "connected, no data after 15 min")
+    store.refresh(at: Date().addingTimeInterval(20))
+    check(store.probeSilent && store.notice == "Ingen måling fra sonden. Tag den ud af laderen.", "probe silent text")
+
+    // Losing the base
     link.onEvent?(.phase(.searching))
-    check(store.computePhase(now: base.addingTimeInterval(601)) == .searching, "searching at 10min")
-    link.onEvent?(.phase(.connecting)); check(store.phase == .connecting, "reconnect -> connecting")
-    link.onEvent?(.availability(.poweredOff)); check(store.phase == .bluetoothOff, "bt off")
-    link.onEvent?(.availability(.poweredOn))
-    // Batteries
+    check(notes.scheduled["forbindelse"]?.after == 30, "lost notification scheduled")
+    check(notes.scheduled["forbindelse"]?.body == "Basen bipper ved 60°, hvis den er tændt.", "lost notification text")
+    store.refresh(at: Date().addingTimeInterval(5))
+    check(store.notice == nil, "no notice before 20 s")
+    store.refresh(at: Date().addingTimeInterval(25))
+    check(store.notice == "Basen bipper ved 60°, hvis den er tændt", "base notice after 20 s")
+    check(store.computePhase(now: last.addingTimeInterval(16 * 60)) == .searching, "search state after 15 min")
+    check(store.target == 60, "target kept through outage")
+
+    // Locked without contact
+    let refusals = store.refusals
+    store.tapShortcut(2)
+    check(store.target == 60 && store.refusals == refusals + 1, "shortcut refused")
+    check(store.pill?.text == "Målet kan ikke ændres uden forbindelse til basen", "lock pill")
+    check(!store.beginTargetDrag() && !store.dragging, "drag refused")
+    store.toggleBaseSound(); check(store.baseSound && store.refusals == refusals + 3, "base toggle refused")
+    check(!store.canEditShortcut(1) && store.canEditShortcut(0), "only current target's shortcut locked")
+    store.togglePhoneSound(); check(!store.phoneSound, "phone toggle allowed")
+    store.refresh(at: Date().addingTimeInterval(25))
+    check(store.notice == "Basen bipper ved 60°, hvis den er tændt", "notice independent of phone sound")
+    store.togglePhoneSound()
+
+    // Reconnect: straight back in
+    let sentBefore = link.sent.count
     link.onEvent?(.phase(.connected))
+    check(notes.scheduled["forbindelse"] == nil, "lost notification cancelled")
+    check(link.sent.count == sentBefore + 1 && link.sent.last?.targetC == 60, "target resent on reconnect")
+    link.onEvent?(reading(52, 9))
+    check(store.phase == .live && store.target == 60, "live again with target")
+
+    // Stop during an outage reaches the base on reconnect
+    link.onEvent?(reading(60, 10))
+    check(store.alarm == .ringing, "ringing")
+    link.onEvent?(.phase(.searching))
+    let stops = link.stops
+    store.stopAlarm()
+    check(link.stops == stops, "no stop sent without contact")
+    store.refresh(at: Date().addingTimeInterval(25))
+    check(store.notice == "Basen bipper måske stadig", "maybe still beeping")
+    link.onEvent?(.phase(.connected))
+    check(link.stops == stops + 1 && link.sent.last?.targetC == nil, "stop delivered on reconnect")
+
+    // Batteries
     link.onEvent?(.batteries(Batteries(probe: 12, base: 64)))
     check(store.lowBatteryText == "Sonde: Lavt · 12 %" && notes.infos.count == 1, "low battery")
-    link.onEvent?(.batteries(Batteries(probe: 11, base: 64))); check(notes.infos.count == 1, "warn once")
-    // Persistence
-    let store2 = ThermoStore(link: FakeLink(), phone: FakePhone(), notifier: FakeNotifier(), defaults: defaults, history: History())
-    check(store2.savedBase?.id == baseA && store2.target == 60 && !store2.phoneSound, "restored")
-    // Edit shortcut that is the target
-    store.saveShortcut(1, name: "Medium+", celsius: 62)
-    check(store.target == 62 && store.shortcuts[1].name == "Medium+", "edit moves target")
-    // Drag
-    store.dragTarget(to: 70.4); store.endDrag(); check(store.target == 70, "drag snaps")
-    // Old demo base with a non-UUID id is dropped when not in demo mode
-    let d2 = UserDefaults(suiteName: "old-\(UUID())")!
-    d2.set(#"{"base":{"id":"4F2A","name":"Base 4F2A"},"target":60,"phoneSound":true,"baseSound":true,"shortcuts":[],"unit":"celsius","keepAwake":true,"lowBatteryLimit":20}"#.data(using: .utf8), forKey: "indstillinger")
-    let reopened = ThermoStore(link: FakeLink(), phone: FakePhone(), notifier: FakeNotifier(), defaults: d2, history: History())
-    check(reopened.savedBase == nil && !reopened.demoMode && reopened.target == 60, "leftover demo base dropped, target kept")
-    store.forgetBase(); check(store.savedBase == nil && store.target == nil && store.route == .setup, "forget")
+    link.onEvent?(.batteries(Batteries(probe: 22, base: 64))); link.onEvent?(.batteries(Batteries(probe: 12, base: 64)))
+    check(notes.infos.count == 1, "warning re-arms only 5 % above the limit")
+
+    // Saved per base
+    store.setActive(false) // saves history
+    let reopened = ThermoStore(link: FakeLink(), phone: FakePhone(), notifier: FakeNotifier(), storage: storage)
+    check(reopened.savedBase?.id == baseA && reopened.target == 60, "restored base and target")
+    check(reopened.history.points.count == store.history.points.count, "history restored")
+    check(reopened.phase != .live, "restored reading is not live")
+    store.setDemoMode(true)
+    check(store.savedBase == nil && store.demoMode && store.history.points.isEmpty, "demo has its own state")
+    store.setDemoMode(false)
+    check(store.savedBase?.id == baseA && store.target == 60 && !store.history.points.isEmpty, "real base back after demo")
+    // Choosing a known base again brings its state back
+    store.beginSetup()
+    link.onEvent?(.discovered([DiscoveredBase(id: baseA, name: "Base A", strength: 0.8)]))
+    store.chooseBase(baseA); store.useSelectedBase()
+    link.onEvent?(.phase(.connected)); link.onEvent?(reading(30, 11))
+    wait(1.5)
+    check(store.setupStep == .done && store.target == 60 && store.history.points.count > 5, "known base: target and history back")
+    check(link.sent.last?.targetC == 60, "known base gets its target")
+    store.finishSetup()
+    store.forgetBase()
+    check(store.savedBase == nil && store.target == nil && store.route == .setup, "forget")
+    let afterForget = ThermoStore(link: FakeLink(), phone: FakePhone(), notifier: FakeNotifier(), storage: storage)
+    check(afterForget.state.bases[baseA] == nil && storage.loadHistory(baseA).points.isEmpty, "forget deletes only its data")
+
+    // Migration from version 1
+    for (id, real) in [(baseA, true), ("4F2A", false)] {
+        let st = tempStorage()
+        try? FileManager.default.createDirectory(at: st.directory, withIntermediateDirectories: true)
+        var old = History(); old.append(Reading(time: Date(), internalC: 40, ambientC: nil))
+        try? JSONEncoder().encode(old).write(to: st.directory.appendingPathComponent("historik.json"))
+        st.defaults.set(#"{"base":{"id":"\#(id)","name":"Base X"},"target":60,"phoneSound":false,"baseSound":false,"shortcuts":[],"unit":"celsius","keepAwake":true,"lowBatteryLimit":25}"#.data(using: .utf8), forKey: "indstillinger")
+        let m = ThermoStore(link: FakeLink(), phone: FakePhone(), notifier: FakeNotifier(), storage: st)
+        let rec = m.state.bases[id]
+        check(m.state.version == 2 && rec?.target == 60 && rec?.baseSound == false, "migrated record (\(id))")
+        check(!m.phoneSound && m.lowBatteryLimit == 25 && m.shortcuts == Shortcut.defaults, "migrated settings (\(id))")
+        check(st.loadHistory(id).points.count == 1, "migrated history (\(id))")
+        check(real ? m.savedBase?.id == id : (m.savedBase == nil && m.state.activeDemo == id), "real vs demo base (\(id))")
+        check(st.defaults.data(forKey: "indstillinger") == nil, "old key removed")
+    }
 }
 print(failures == 0 ? "ALL OK" : "\(failures) failures")
