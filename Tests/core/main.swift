@@ -247,6 +247,68 @@ MainActor.assumeIsolated {
     let afterForget = ThermoStore(link: FakeLink(), phone: FakePhone(), notifier: FakeNotifier(), storage: storage)
     check(afterForget.state.bases[baseA] == nil && storage.loadHistory(baseA).points.isEmpty, "forget deletes only its data")
 
+    // Three modes and the six-hour cook
+    @MainActor func cookStore(lastReadingAgo: TimeInterval, target: Double?) -> (ThermoStore, FakeLink, Storage) {
+        let st = tempStorage()
+        var saved = SavedState()
+        saved.bases[baseA] = BaseRecord(name: "Base A", target: target, baseSound: true,
+                                        lastUsed: Date().addingTimeInterval(-lastReadingAgo))
+        saved.activeReal = baseA
+        st.save(saved)
+        var h = History()
+        for i in stride(from: 300.0, through: 0, by: -10) {
+            h.append(Reading(time: Date().addingTimeInterval(-lastReadingAgo - i), internalC: 50, ambientC: 120))
+        }
+        st.saveHistory(h, baseA)
+        let l = FakeLink()
+        let m = ThermoStore(link: l, phone: FakePhone(), notifier: FakeNotifier(), storage: st)
+        m.start()
+        return (m, l, st)
+    }
+
+    let (recent, _, _) = cookStore(lastReadingAgo: 60, target: 60)
+    check(recent.route == .main && recent.phase == .stale, "opened 1 min after data: main, grey")
+    recent.refresh(at: Date().addingTimeInterval(15 * 60))
+    check(recent.route == .waiting, "15 min without data: waiting screen")
+
+    let (fresh, freshLink, _) = cookStore(lastReadingAgo: 16 * 60, target: 60)
+    check(fresh.route == .waiting, "opened 16 min after data: waiting screen")
+    check(fresh.target == 60, "target cached while waiting")
+    freshLink.onEvent?(.availability(.poweredOn))
+    freshLink.onEvent?(.phase(.connected))
+    check(freshLink.sent.last?.targetC == 60, "cached target re-sent on connect")
+    check(fresh.route == .waiting, "connected but no reading yet: still waiting")
+    freshLink.onEvent?(reading(55))
+    check(fresh.route == .main && fresh.phase == .live, "first reading: main screen")
+    check(fresh.history.points.count > 20, "graph keeps the earlier readings")
+
+    let (cold, coldLink, coldStorage) = cookStore(lastReadingAgo: 2 * 3600, target: 60)
+    check(cold.route == .waiting && cold.target == 60, "opened 2 h later: waiting, target cached")
+    cold.refresh(at: Date().addingTimeInterval(4 * 3600 + 60))
+    check(cold.target == nil, "target expires 6 h after the last reading")
+    check(cold.history.points.isEmpty, "old readings dropped after 6 h")
+    coldLink.onEvent?(.availability(.poweredOn))
+    coldLink.onEvent?(.phase(.connected))
+    check(coldLink.sent.last?.targetC == nil, "base gets no target after expiry")
+    check(coldStorage.loadState().bases[baseA]?.target == nil, "expiry saved")
+
+    let (expired, expiredLink, _) = cookStore(lastReadingAgo: 7 * 3600, target: 60)
+    check(expired.target == nil && expired.history.points.isEmpty, "opened after 7 h: cold start")
+    expiredLink.onEvent?(.availability(.poweredOn))
+    expiredLink.onEvent?(.phase(.connected))
+    check(expiredLink.sent.last?.targetC == nil, "cold start sends no target")
+
+    let (ringing, ringLink, _) = cookStore(lastReadingAgo: 0, target: 60)
+    ringLink.onEvent?(.availability(.poweredOn)); ringLink.onEvent?(.phase(.connected))
+    ringLink.onEvent?(reading(61))
+    check(ringing.alarm == .ringing, "ringing")
+    ringLink.onEvent?(.phase(.searching))
+    ringing.refresh(at: Date().addingTimeInterval(20 * 60))
+    check(ringing.route == .main, "ringing alarm keeps the main screen")
+    ringing.stopAlarm()
+    ringing.refresh(at: Date().addingTimeInterval(20 * 60))
+    check(ringing.route == .waiting, "after stop: waiting screen")
+
     // Migration from version 1
     for (id, real) in [(baseA, true), ("4F2A", false)] {
         let st = tempStorage()

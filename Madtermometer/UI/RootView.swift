@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Connects the three screens: first start, thermometer and settings.
+/// The three modes (first use, main screen, waiting screen) plus settings on top.
 struct RootView: View {
     let store: ThermoStore
     let simulator: SimulatedBase?
@@ -12,6 +12,8 @@ struct RootView: View {
                 switch store.route {
                 case .main:
                     MainScreen(store: store, openSettings: openSettings)
+                case .waiting:
+                    WaitingView(store: store, openSettings: openSettings)
                 case .setup:
                     if store.inSetup {
                         FirstStartView(store: store)

@@ -49,8 +49,10 @@ enum Timing {
     static let staleAfter: TimeInterval = 5
     /// Then a line about who can still give an alarm.
     static let noticeAfter: TimeInterval = 20
-    /// Then the plain search state. The target stays.
+    /// Then the waiting screen. The target stays cached.
     static let forgetAfter: TimeInterval = 15 * 60
+    /// A cook is over after this long without data: target and history start fresh.
+    static let cookLifetime: TimeInterval = History.keep
     /// Connected but the probe sends nothing usable (e.g. in its charger).
     static let probeSilentAfter: TimeInterval = 8
     /// Background notification when the base has been gone this long.
@@ -97,6 +99,8 @@ final class ThermoStore {
     private(set) var probeSilent = false
     /// One line about the situation: probe silent, or who can still alarm.
     private(set) var notice: String?
+    /// A reading in the last 15 minutes: the main screen is shown.
+    private(set) var hasRecentData = false
 
     // First start
     private(set) var inSetup = false
@@ -137,6 +141,7 @@ final class ThermoStore {
         state = s
         history = s.activeBaseID.map(storage.loadHistory) ?? History()
         restoreRecentReading()
+        expireOldCook(now: Date())
         link.onEvent = { [weak self] event in self?.handle(event) }
     }
 
@@ -157,8 +162,13 @@ final class ThermoStore {
         timer = t
     }
 
-    var route: Route { savedBase == nil || inSetup ? .setup : .main }
-    enum Route { case setup, main }
+    /// Three modes: first use (no base), the main screen (data in the last 15 min,
+    /// or an alarm that hasn't been stopped), and the waiting screen (everything else).
+    var route: Route {
+        if savedBase == nil || inSetup { return .setup }
+        return hasRecentData || alarm == .ringing ? .main : .waiting
+    }
+    enum Route { case setup, main, waiting }
 
     // MARK: - Saved values
 
@@ -306,7 +316,7 @@ final class ThermoStore {
     func dragTarget(to c: Double) {
         guard dragging else { return }
         let v = min(100, max(0, unit.snap(c)))
-        if target != v { updateActiveRecord { $0.target = v } }
+        if target != v { updateActiveRecord { $0.target = v; $0.lastUsed = Date() } }
     }
 
     func endDrag() {
@@ -330,7 +340,10 @@ final class ThermoStore {
         }
         if alarm == .ringing { silencePhoneAndNotifications() }
         alarm = .idle
-        updateActiveRecord { $0.target = c.map { min(100, max(0, $0)) } }
+        updateActiveRecord {
+            $0.target = c.map { min(100, max(0, $0)) }
+            $0.lastUsed = Date()
+        }
         syncBase()
         evaluateAlarm()
         return true
@@ -493,6 +506,7 @@ final class ThermoStore {
             let wasConnected = linkPhase == .connected
             linkPhase = p
             if p == .connected {
+                expireOldCook(now: Date())
                 connectedSince = Date()
                 notifier.cancelInfo(id: Self.lostID)
                 if !wasConnected {
@@ -626,6 +640,9 @@ final class ThermoStore {
 
     /// Recomputes phase, search text and notice. Runs on every tick and event.
     func refresh(at now: Date = Date()) {
+        expireOldCook(now: now)
+        let recent = latest.map { now.timeIntervalSince($0.time) < Timing.forgetAfter } ?? false
+        if recent != hasRecentData { hasRecentData = recent }
         let p = computePhase(now: now)
         if p != phase {
             phase = p
@@ -650,6 +667,22 @@ final class ThermoStore {
             text = outageText
         }
         if text != notice { notice = text }
+    }
+
+    /// After six hours without data the cook is over: the cached target is dropped
+    /// (the base gets "no target" on the next connect) and old readings go.
+    private func expireOldCook(now: Date) {
+        // The newer of the last reading and when the target was last set.
+        let lastSeen = [history.last?.time, activeRecord?.lastUsed].compactMap { $0 }.max()
+        if target != nil, let seen = lastSeen, now.timeIntervalSince(seen) > Timing.cookLifetime {
+            DiagnosticsLog.shared.add("Målet er udløbet efter 6 timer uden data")
+            updateActiveRecord { $0.target = nil }
+            if alarm != .ringing { alarm = .idle }
+            if linkPhase == .connected { syncBase() }
+        }
+        if let first = history.points.first, now.timeIntervalSince(first.time) > History.keep {
+            history.trim(now: now)
+        }
     }
 
     // MARK: - First start

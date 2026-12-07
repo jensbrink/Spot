@@ -40,8 +40,20 @@ If the build fails in step 2, the log shows the line. Send it to me and I'll fix
 - **Without data** (from the last reading):
   - after 5 s: grey and still, with "Sidst målt 19.12".
   - after 20 s: one line saying who can still alert you: "Basen bipper ved 60°, hvis den er tændt", "Telefonen kan ikke give besked uden forbindelse" or "Basen bipper måske stadig".
-  - after 15 min: the plain search state, with the target kept. When the base returns, at any time, the app goes straight back in.
+  - after 15 min: the waiting screen (see below).
   - Connected but with no probe values: "Ingen måling fra sonden. Tag den ud af laderen" after 8 s.
+- **Three modes:**
+  - **First use:** no base chosen, either the very first time or after "Glem base".
+  - **Main screen:** data in the last 15 minutes (live, or grey during a short outage), or an alarm that hasn't been stopped.
+  - **Waiting screen:** no data for 15 minutes, after a drop or simply because the thermometer hasn't been used.
+    - It's calm, in the first-start style: "Venter på Base 4F2A", then "Forbinder", "Basen er forbundet" (probe in its charger), or a Bluetooth notice.
+    - It makes no claims about the target.
+    - The gear opens settings. "Vis temperaturgraf" (only when there are readings) shows the saved curve.
+  - **At the first reading,** the main screen returns.
+- **Six-hour cook:**
+  - Readings are kept for 6 hours.
+  - The last target is kept until 6 hours after the last reading or target change. Within that time, a reconnect re-sends the target and the graph carries on.
+  - After 6 hours the cook is over: no target (the base gets "no target") and an empty graph.
 - **The target can't change without contact,** so the base always holds what the app shows. Trying gives a short pill and a haptic "no".
 - **Connection lost in the background:** after 30 s, one notification saying who can still alert you. It's cancelled if the base comes back.
 - **State per base:** target, base sound and history are saved per base. Shortcuts, units and other settings are shared. Demo mode has its own state, so switching loses nothing. "Glem base" deletes only that base's data.

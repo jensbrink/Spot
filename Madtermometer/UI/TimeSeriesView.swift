@@ -5,6 +5,10 @@ import SwiftUI
 /// A long hold opens the window choices: 30 min, 1, 3 or 6 hours.
 struct TimeSeriesView: View {
     let store: ThermoStore
+    /// A set window without the choices (the waiting screen's graph).
+    var fixedWindow: TimeInterval?
+    /// The dotted target line. Off where the app can't vouch for the target.
+    var showsTarget = true
 
     @State private var glide = WindowGlide()
     @State private var gliding = false
@@ -20,7 +24,7 @@ struct TimeSeriesView: View {
     var body: some View {
         // Redraw every 5 s so the window slides; at full rate only while gliding.
         TimelineView(.animation(minimumInterval: gliding ? nil : 5)) { context in
-            let window = glide.tween.value(at: context.date.timeIntervalSinceReferenceDate)
+            let window = fixedWindow ?? glide.tween.value(at: context.date.timeIntervalSinceReferenceDate)
             let end = max(context.date, store.latest?.time ?? context.date)
             let start = end.addingTimeInterval(-window)
             VStack(spacing: 6) {
@@ -28,7 +32,7 @@ struct TimeSeriesView: View {
                     .frame(height: 110)
                     .contentShape(Rectangle())
                     .onTapGesture { if choosing { close() } }
-                    .onLongPressGesture(minimumDuration: 0.5) { open() }
+                    .onLongPressGesture(minimumDuration: 0.5) { if fixedWindow == nil { open() } }
                 ZStack {
                     HStack {
                         Text(Format.clock(start))
@@ -53,8 +57,8 @@ struct TimeSeriesView: View {
         .sensoryFeedback(.impact(weight: .medium), trigger: openTick)
         .onAppear { glide.jump(to: store.chartWindow) }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Intern temperatur \(Self.title(store.chartWindow))")
-        .accessibilityAction(named: "Skift tidsrum") { cycle() }
+        .accessibilityLabel("Intern temperatur \(Self.title(fixedWindow ?? store.chartWindow))")
+        .accessibilityAction(named: "Skift tidsrum") { if fixedWindow == nil { cycle() } }
     }
 
     // MARK: Window choices
@@ -134,7 +138,8 @@ struct TimeSeriesView: View {
     // MARK: Drawing
 
     private func chart(start: Date, end: Date) -> some View {
-        let targetY = Self.y(store.target ?? 0)
+        let target = showsTarget ? store.target : nil
+        let targetY = Self.y(target ?? 0)
         let segments = store.history.segments(from: start, to: end)
         return ZStack(alignment: .topLeading) {
             Canvas { ctx, size in
@@ -161,7 +166,7 @@ struct TimeSeriesView: View {
 
             // Target: dotted line and its number, moving with the ring's spring.
             ZStack(alignment: .topLeading) {
-                Text(store.target.map { store.unit.label($0) } ?? "")
+                Text(target.map { store.unit.label($0) } ?? "")
                     .font(.sora(15, .semibold))
                     .foregroundStyle(Color.ink)
                     .frame(height: 16)
@@ -171,10 +176,10 @@ struct TimeSeriesView: View {
                     .frame(height: 1.5)
                     .offset(y: -0.75)
             }
-            .offset(y: store.target == nil ? 100 : targetY)
-            .opacity(store.target == nil ? 0 : 1)
+            .offset(y: target == nil ? 100 : targetY)
+            .opacity(target == nil ? 0 : 1)
             .animation(store.dragging ? nil : .mark, value: targetY)
-            .animation(.easeInOut(duration: 0.3), value: store.target == nil)
+            .animation(.easeInOut(duration: 0.3), value: target == nil)
         }
     }
 }

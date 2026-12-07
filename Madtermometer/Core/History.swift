@@ -20,6 +20,12 @@ struct History: Codable {
 
     var last: Reading? { points.last }
 
+    /// Drops readings older than six hours (e.g. after the app was closed for a while).
+    mutating func trim(now: Date) {
+        let cutoff = now.addingTimeInterval(-Self.keep)
+        if let first = points.first, first.time < cutoff { points.removeAll { $0.time < cutoff } }
+    }
+
     /// Rise in °C per minute over the last ~3 minutes (least squares).
     /// Needs at least 20 seconds of data; otherwise 0.
     func risePerMinute(now: Date, window: TimeInterval = 180) -> Double {
