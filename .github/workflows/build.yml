@@ -3,13 +3,21 @@ name: Byg app
 on:
   push:
     branches: [main]
+    # The build's own commit of the IPA shouldn't start a new build.
+    paths-ignore: ['Bygget/**']
   workflow_dispatch:
+
+# Needed to commit the finished IPA back to the repo.
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Installer XcodeGen
         run: brew install xcodegen
@@ -36,3 +44,15 @@ jobs:
         with:
           name: Madtermometer-ipa
           path: Madtermometer.ipa
+
+      # Puts the IPA in Bygget/ in the repo: Pull in GitHub Desktop and it's in your folder.
+      - name: Gem IPA i repoet
+        run: |
+          mkdir -p Bygget
+          cp Madtermometer.ipa Bygget/Madtermometer.ipa
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add Bygget/Madtermometer.ipa
+          git commit -m "IPA bygget fra ${GITHUB_SHA::7} [skip ci]" || exit 0
+          git pull --rebase origin main
+          git push
