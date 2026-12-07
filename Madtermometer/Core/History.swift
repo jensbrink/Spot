@@ -1,29 +1,86 @@
 import Foundation
 
-/// Received measurements. Gaps stay gaps: nothing is filled in.
+/// The cook's temperatures in 15-second steps, kept for six hours.
+///
+/// Readings arrive about every 2 s; each is folded into the average of its
+/// 15-second bucket (locked to the clock: :00, :15, :30, :45) as it arrives.
+/// That is all the graph and the scrubbing need, the line stays calm, and a full
+/// bucket never changes again. The big number and the alarm use the raw reading.
+/// Gaps stay gaps: nothing is filled in.
 struct History: Codable {
+    /// One point per bucket, timed at the bucket's middle.
     private(set) var points: [Reading] = []
+    /// The bucket still filling up (its start), and how many readings it holds.
+    private var openStart: Double?
+    private var openCount = 0
+    private var openAmbientCount = 0
+    /// 2 = buckets. Older files held raw readings and are converted on load.
+    private var format: Int? = 2
 
+    init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case points, openStart, openCount, openAmbientCount, format
+    }
+
+    /// Tolerant: files from earlier builds only have `points`.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        points = try c.decode([Reading].self, forKey: .points)
+        openStart = try c.decodeIfPresent(Double.self, forKey: .openStart)
+        openCount = try c.decodeIfPresent(Int.self, forKey: .openCount) ?? 0
+        openAmbientCount = try c.decodeIfPresent(Int.self, forKey: .openAmbientCount) ?? 0
+        format = try c.decodeIfPresent(Int.self, forKey: .format)
+    }
+
+    static let bucket: TimeInterval = 15
     /// Keep six hours, as in the specification.
     static let keep: TimeInterval = 6 * 3600
-    /// The base sends about every 2 s. A longer silence is drawn as a break.
-    static let gap: TimeInterval = 10
+    /// The line breaks when more than one bucket in a row is missing (over 30 s).
+    static let gap: TimeInterval = 2 * bucket + 1
+
+    static func bucketStart(_ t: Date) -> Double {
+        (t.timeIntervalSince1970 / bucket).rounded(.down) * bucket
+    }
 
     mutating func append(_ r: Reading) {
-        if let last = points.last, r.time <= last.time { return }
-        points.append(r)
-        let cutoff = r.time.addingTimeInterval(-Self.keep)
-        if let first = points.first, first.time < cutoff {
-            points.removeAll { $0.time < cutoff }
+        let start = Self.bucketStart(r.time)
+        // The bucket still filling up; derived from the last point if not recorded.
+        let open = openStart ?? points.last.map { Self.bucketStart($0.time) }
+        if let open, start == open, var p = points.last {
+            openStart = open
+            openCount = max(openCount, 1) + 1
+            p.internalC += (r.internalC - p.internalC) / Double(openCount)
+            if let a = r.ambientC {
+                openAmbientCount += 1
+                p.ambientC = (p.ambientC ?? a) + (a - (p.ambientC ?? a)) / Double(openAmbientCount)
+            }
+            points[points.count - 1] = p
+            return
         }
+        if let open, start < open { return } // Older than what we have.
+        openStart = start
+        openCount = 1
+        openAmbientCount = r.ambientC == nil ? 0 : 1
+        points.append(Reading(time: Date(timeIntervalSince1970: start + Self.bucket / 2),
+                              internalC: r.internalC, ambientC: r.ambientC))
+        trim(now: r.time)
     }
 
     var last: Reading? { points.last }
 
-    /// Drops readings older than six hours (e.g. after the app was closed for a while).
+    /// Drops points older than six hours (e.g. after the app was closed for a while).
     mutating func trim(now: Date) {
         let cutoff = now.addingTimeInterval(-Self.keep)
         if let first = points.first, first.time < cutoff { points.removeAll { $0.time < cutoff } }
+    }
+
+    /// Converts a history saved by earlier builds (raw readings every ~2 s).
+    func normalized() -> History {
+        guard format != 2 else { return self }
+        var h = History()
+        for p in points { h.append(p) }
+        return h
     }
 
     /// Rise in °C per minute over the last ~3 minutes (least squares).
@@ -66,27 +123,85 @@ struct History: Codable {
         if !run.isEmpty { result.append(run) }
         return result
     }
+
+    /// Average internal temperature in [from, to), or nil when there are no points.
+    func average(from: Date, to: Date) -> Double? {
+        // Points are sorted: find the first one in range by binary search.
+        var lo = 0, hi = points.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if points[mid].time < from { lo = mid + 1 } else { hi = mid }
+        }
+        var sum = 0.0, n = 0
+        var i = lo
+        while i < points.count, points[i].time < to {
+            sum += points[i].internalC
+            n += 1
+            i += 1
+        }
+        return n > 0 ? sum / Double(n) : nil
+    }
 }
 
-extension Array where Element == Reading {
-    /// At most `count` points: the average of each equal time slice.
-    /// Keeps a 6-hour graph (about 10,000 readings) light to draw.
-    func thinned(to count: Int) -> [Reading] {
-        guard self.count > count, count > 1, let a = first, let b = last else { return self }
-        let span = b.time.timeIntervalSince(a.time)
-        guard span > 0 else { return [b] }
-        var buckets = [[Reading]](repeating: [], count: count)
-        for r in self {
-            let i = Swift.min(count - 1, Int(r.time.timeIntervalSince(a.time) / span * Double(count)))
-            buckets[i].append(r)
+/// Scrubbing moves in whole-minute steps, so every step has its own clock time.
+enum ScrubStep {
+    static func length(window: TimeInterval) -> TimeInterval {
+        switch window {
+        case ...3600: return 60
+        case ...(3 * 3600): return 120
+        default: return 300
         }
-        var out = buckets.compactMap { bucket -> Reading? in
-            guard let last = bucket.last else { return nil }
-            let avg = bucket.map(\.internalC).reduce(0, +) / Double(bucket.count)
-            return Reading(time: last.time, internalC: avg, ambientC: last.ambientC)
+    }
+
+    /// The step (locked to the clock) that contains `t`.
+    static func start(of t: Date, window: TimeInterval) -> Date {
+        let len = length(window: window)
+        return Date(timeIntervalSince1970: (t.timeIntervalSince1970 / len).rounded(.down) * len)
+    }
+}
+
+/// A gentle curve through points without overshoot (monotone cubic, Fritsch–Carlson):
+/// it never bulges above or below the measured values, so no fake peaks.
+enum GentleCurve {
+    struct Segment: Equatable {
+        var to: (x: Double, y: Double)
+        var c1: (x: Double, y: Double)
+        var c2: (x: Double, y: Double)
+
+        static func == (a: Segment, b: Segment) -> Bool {
+            a.to == b.to && a.c1 == b.c1 && a.c2 == b.c2
         }
-        // Always end on the true newest value.
-        out[out.count - 1] = b
+    }
+
+    /// Cubic segments from the first point onward. `xs` must increase.
+    static func segments(xs: [Double], ys: [Double]) -> [Segment] {
+        let n = xs.count
+        guard n >= 2 else { return [] }
+        var h = [Double](), d = [Double]()
+        for i in 0..<(n - 1) {
+            h.append(xs[i + 1] - xs[i])
+            d.append(h[i] > 0 ? (ys[i + 1] - ys[i]) / h[i] : 0)
+        }
+        var m = [Double](repeating: 0, count: n)
+        m[0] = d[0]
+        m[n - 1] = d[n - 2]
+        if n > 2 {
+            for i in 1..<(n - 1) where d[i - 1] * d[i] > 0 {
+                let w1: Double = 2 * h[i] + h[i - 1]
+                let w2: Double = h[i] + 2 * h[i - 1]
+                let denominator: Double = w1 / d[i - 1] + w2 / d[i]
+                m[i] = (w1 + w2) / denominator
+            }
+        }
+        var out: [Segment] = []
+        for i in 0..<(n - 1) {
+            let third: Double = h[i] / 3
+            let c1x: Double = xs[i] + third
+            let c1y: Double = ys[i] + m[i] * third
+            let c2x: Double = xs[i + 1] - third
+            let c2y: Double = ys[i + 1] - m[i + 1] * third
+            out.append(Segment(to: (x: xs[i + 1], y: ys[i + 1]), c1: (x: c1x, y: c1y), c2: (x: c2x, y: c2y)))
+        }
         return out
     }
 }

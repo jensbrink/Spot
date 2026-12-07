@@ -73,7 +73,7 @@ struct Storage {
     func loadHistory(_ baseID: String) -> History {
         guard let data = try? Data(contentsOf: historyURL(baseID)),
               let h = try? JSONDecoder().decode(History.self, from: data) else { return History() }
-        return h
+        return h.normalized()
     }
 
     func saveHistory(_ h: History, _ baseID: String) {
