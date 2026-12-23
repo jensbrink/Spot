@@ -23,7 +23,11 @@ final class AppModel {
         links.setDemo(store.demoMode)
         store.demoSwitcher = { [weak links] on in links?.setDemo(on) }
         notifier.onAlarmTapped = { [weak store] in store?.stopAlarm() }
+        notifier.onEndCook = { [weak store] in store?.endCook() }
         store.start()
+        // Launched in the background (by Bluetooth or a notification button):
+        // tell the store, so it doesn't hold the base as if the app were open.
+        if UIApplication.shared.applicationState == .background { store.setActive(false) }
     }
 }
 

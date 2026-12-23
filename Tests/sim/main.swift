@@ -3,7 +3,7 @@ import Foundation
 @MainActor final class N: Notifying {
     func currentPermission(_ d: @escaping (NotificationPermission) -> Void) { d(.allowed) }
     func requestPermission(_ d: @escaping (NotificationPermission) -> Void) { d(.allowed) }
-    func postAlarm(title: String, withSound: Bool) {}; func cancelAlarm() {}; func postInfo(id: String, title: String, body: String, after: TimeInterval) {}; func cancelInfo(id: String) {}
+    func postAlarm(title: String, withSound: Bool) {}; func cancelAlarm() {}; func postInfo(id: String, title: String, body: String, after: TimeInterval, offerEndCook: Bool) {}; func cancelInfo(id: String) {}
 }
 func spin(_ s: Double) { let e = Date().addingTimeInterval(s); while Date() < e { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) } }
 var fails = 0

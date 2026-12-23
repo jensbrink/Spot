@@ -6,6 +6,11 @@ struct BaseRecord: Codable, Equatable {
     var target: Double?
     var baseSound = true
     var lastUsed = Date()
+    /// "Afslut måling" was chosen: wait, and start a fresh graph at the next reading.
+    /// Optional, so state saved before this existed still loads.
+    var cookEnded: Bool?
+    /// nil: saved before other kinds existed, so a Temprobe.
+    var kind: BaseKind?
 }
 
 /// Everything the app saves, apart from histories (one file per base).

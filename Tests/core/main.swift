@@ -8,13 +8,13 @@ import Foundation
 }
 @MainActor final class FakeNotifier: Notifying {
     var alarms: [(String, Bool)] = []; var cancels = 0; var infos: [String] = []
-    var scheduled: [String: (body: String, after: TimeInterval)] = [:]
+    var scheduled: [String: (title: String, body: String, after: TimeInterval)] = [:]
     func currentPermission(_ done: @escaping (NotificationPermission) -> Void) { done(.allowed) }
     func requestPermission(_ done: @escaping (NotificationPermission) -> Void) { done(.allowed) }
     func postAlarm(title: String, withSound: Bool) { alarms.append((title, withSound)) }
     func cancelAlarm() { cancels += 1 }
-    func postInfo(id: String, title: String, body: String, after: TimeInterval) {
-        if after > 0 { scheduled[id] = (body, after) } else { infos.append(title) }
+    func postInfo(id: String, title: String, body: String, after: TimeInterval, offerEndCook: Bool) {
+        if after > 0 { scheduled[id] = (title, body, after) } else { infos.append(title) }
     }
     func cancelInfo(id: String) { scheduled[id] = nil }
 }
@@ -23,11 +23,12 @@ import Foundation
     var hasBluetoothPermission = true
     var isSimulated: Bool { true }
     var sent: [BaseAlarmSetting] = []; var stops = 0; var connects: [String] = []; var discovering = false
+    var disconnects = 0
     func activate() {}
     func startDiscovery() { discovering = true }
     func stopDiscovery() { discovering = false }
     func connect(to id: String) { connects.append(id) }
-    func disconnect() {}
+    func disconnect() { disconnects += 1 }
     func send(_ s: BaseAlarmSetting) { sent.append(s) }
     func stopBeep() { stops += 1 }
 }
@@ -75,19 +76,54 @@ MainActor.assumeIsolated {
     check(abs(TempUnit.fahrenheit.snap(60.2) - 60.0) < 0.3, "F snap")
     check(Format.clock(Date(timeIntervalSince1970: 0)).contains("."), "clock dot")
 
-    // History
-    var h = History(); let t0 = Date()
-    for i in 0..<91 { h.append(Reading(time: t0.addingTimeInterval(Double(i*2)), internalC: 10 + Double(i*2)/60*0.75, ambientC: 120)) }
+    // History: 15-second buckets locked to the clock
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000) // :00 of a minute (divisible by 15)
+    var h = History()
+    for i in 0..<91 { h.append(Reading(time: t0.addingTimeInterval(Double(i * 2)), internalC: 10 + Double(i * 2) / 60 * 0.75, ambientC: 120)) }
+    check(h.points.count == 13, "180 s of readings -> 13 buckets (got \(h.points.count))")
+    check(h.points[0].time == t0.addingTimeInterval(7.5), "bucket timed at its middle")
+    let firstAvg = (0..<8).map { 10 + Double($0 * 2) / 60 * 0.75 }.reduce(0, +) / 8
+    check(abs(h.points[0].internalC - firstAvg) < 1e-9, "bucket holds the average")
     let rise = h.risePerMinute(now: t0.addingTimeInterval(180))
-    check(abs(rise - 0.75) < 0.01, "rise 0.75 got \(rise)")
-    h.append(Reading(time: t0.addingTimeInterval(240), internalC: 12, ambientC: nil))
-    check(h.segments(from: t0, to: t0.addingTimeInterval(300)).count == 2, "gap splits")
+    check(abs(rise - 0.75) < 0.02, "rise 0.75 from buckets, got \(rise)")
+    h.append(Reading(time: t0.addingTimeInterval(210), internalC: 12, ambientC: nil)) // one bucket missing
+    check(h.segments(from: t0, to: t0.addingTimeInterval(300)).count == 1, "one missing bucket is not a gap")
+    h.append(Reading(time: t0.addingTimeInterval(260), internalC: 12, ambientC: nil)) // two missing
+    check(h.segments(from: t0, to: t0.addingTimeInterval(300)).count == 2, "two missing buckets break the line")
     let seg = h.segments(from: t0.addingTimeInterval(61), to: t0.addingTimeInterval(180))
-    check(seg.first?.first?.time == t0.addingTimeInterval(60), "includes point before window")
-    var long: [Reading] = []
-    for i in 0..<10_800 { long.append(Reading(time: t0.addingTimeInterval(Double(i * 2)), internalC: Double(i % 100), ambientC: nil)) }
-    let thin = long.thinned(to: 342)
-    check(thin.count <= 342 && thin.last == long.last, "thinned to screen width, newest kept")
+    check(seg.first?.first?.time == t0.addingTimeInterval(52.5), "includes point before window")
+    // Drawn points: shared by curve and scrubbing
+    let newest = Reading(time: t0.addingTimeInterval(268), internalC: 12.4, ambientC: nil)
+    let runs = h.drawnRuns(from: t0.addingTimeInterval(30), to: t0.addingTimeInterval(270), latest: newest)
+    check(runs.last?.last == newest, "line ends at the newest raw reading")
+    check(History.nearest(to: t0.addingTimeInterval(269), in: runs, from: t0.addingTimeInterval(30)) == newest, "newest point scrubbable")
+    check(History.nearest(to: t0.addingTimeInterval(38), in: runs, from: t0.addingTimeInterval(30))?.time == t0.addingTimeInterval(37.5), "nearest drawn point")
+    check(History.nearest(to: t0.addingTimeInterval(0), in: runs, from: t0.addingTimeInterval(30))?.time == t0.addingTimeInterval(37.5), "point before window not scrubbable")
+    let staleNewest = Reading(time: t0.addingTimeInterval(400), internalC: 1, ambientC: nil)
+    check(h.drawnRuns(from: t0, to: t0.addingTimeInterval(500), latest: staleNewest).last?.last != staleNewest, "newest not joined across a gap")
+    check(Format.clockSeconds(t0).split(separator: ".").count == 3, "clock with seconds")
+    // Old raw history converts to buckets
+    var raw: [Reading] = []
+    for i in 0..<30 { raw.append(Reading(time: t0.addingTimeInterval(Double(i * 2)), internalC: Double(i), ambientC: nil)) }
+    let oldJSON = "{\"points\":" + String(data: try! JSONEncoder().encode(raw), encoding: .utf8)! + "}"
+    let old = try! JSONDecoder().decode(History.self, from: oldJSON.data(using: .utf8)!)
+    check(old.points.count == 30 && old.normalized().points.count == 4, "old raw history -> buckets")
+    let roundTrip = try! JSONDecoder().decode(History.self, from: JSONEncoder().encode(h))
+    check(roundTrip.normalized().points.count == h.points.count, "new history stays as is")
+    // Gentle curve: through every point, never beyond neighbouring values
+    let xs: [Double] = [0, 10, 20, 30, 40, 50], ys: [Double] = [10, 10, 30, 31, 31, 20]
+    let curve = GentleCurve.segments(xs: xs, ys: ys)
+    check(curve.count == 5 && curve.enumerated().allSatisfy { $0.element.to.x == xs[$0.offset + 1] && $0.element.to.y == ys[$0.offset + 1] }, "curve passes through points")
+    var overshoot = false
+    for (k, c) in curve.enumerated() {
+        let lo = min(ys[k], ys[k + 1]), hi = max(ys[k], ys[k + 1])
+        for step in 0...20 {
+            let t = Double(step) / 20, u = 1 - t
+            let y = u*u*u*ys[k] + 3*u*u*t*c.c1.y + 3*u*t*t*c.c2.y + t*t*t*c.to.y
+            if y < lo - 1e-9 || y > hi + 1e-9 { overshoot = true }
+        }
+    }
+    check(!overshoot, "curve never overshoots (no fake peaks)")
 
     // Store
     func tempStorage() -> Storage {
@@ -175,8 +211,7 @@ MainActor.assumeIsolated {
 
     // Losing the base
     link.onEvent?(.phase(.searching))
-    check(notes.scheduled["forbindelse"]?.after == 30, "lost notification scheduled")
-    check(notes.scheduled["forbindelse"]?.body == "Basen bipper ved 60°, hvis den er tændt.", "lost notification text")
+    check(notes.scheduled["forbindelse"] == nil, "no silence notification while the app is open")
     store.refresh(at: Date().addingTimeInterval(5))
     check(store.notice == nil, "no notice before 20 s")
     store.refresh(at: Date().addingTimeInterval(25))
@@ -227,7 +262,7 @@ MainActor.assumeIsolated {
     store.setActive(false) // saves history
     let reopened = ThermoStore(link: FakeLink(), phone: FakePhone(), notifier: FakeNotifier(), storage: storage)
     check(reopened.savedBase?.id == baseA && reopened.target == 60, "restored base and target")
-    check(reopened.history.points.count == store.history.points.count, "history restored")
+    check(reopened.history.points.count == store.history.points.count && !store.history.points.isEmpty, "history restored")
     check(reopened.phase != .live, "restored reading is not live")
     store.setDemoMode(true)
     check(store.savedBase == nil && store.demoMode && store.history.points.isEmpty, "demo has its own state")
@@ -239,7 +274,7 @@ MainActor.assumeIsolated {
     store.chooseBase(baseA); store.useSelectedBase()
     link.onEvent?(.phase(.connected)); link.onEvent?(reading(30, 11))
     wait(1.5)
-    check(store.setupStep == .done && store.target == 60 && store.history.points.count > 5, "known base: target and history back")
+    check(store.setupStep == .done && store.target == 60 && store.history.points.count >= 1, "known base: target and history back")
     check(link.sent.last?.targetC == 60, "known base gets its target")
     store.finishSetup()
     store.forgetBase()
@@ -247,8 +282,34 @@ MainActor.assumeIsolated {
     let afterForget = ThermoStore(link: FakeLink(), phone: FakePhone(), notifier: FakeNotifier(), storage: storage)
     check(afterForget.state.bases[baseA] == nil && storage.loadHistory(baseA).points.isEmpty, "forget deletes only its data")
 
+    // An AiLink case: no base alarm, so the phone is the only one that can beep.
+    do {
+        let st = tempStorage(), l = FakeLink(), notes = FakeNotifier()
+        let s = ThermoStore(link: l, phone: FakePhone(), notifier: notes, storage: st)
+        s.beginSetup()
+        l.onEvent?(.discovered([DiscoveredBase(id: baseA, name: "Base A", strength: 0.8, kind: .ailink)]))
+        s.chooseBase(baseA); s.useSelectedBase()
+        l.onEvent?(.phase(.connected)); l.onEvent?(reading(30, 0))
+        wait(1.5)
+        s.finishSetup()
+        check(s.baseKind == .ailink && s.state.bases[baseA]?.kind == .ailink, "kind saved")
+        check(!s.baseSound && !s.baseSettingPending, "no base sound")
+        s.toggleBaseSound()
+        check(!s.baseSound, "base sound can't be turned on")
+        _ = s.setTarget(60)
+        check(s.target == 60 && l.sent.last?.targetC == nil, "target stays in the phone")
+        check(s.summary(60) == "Telefonen bipper ved 60°", "summary names only the phone")
+        s.setActive(false)
+        l.onEvent?(.phase(.searching))
+        let body = notes.scheduled["forbindelse"]?.body ?? ""
+        check(body.hasPrefix("Ligger sonden i basen?") && body.contains("Telefonen kan ikke"), "outage text for a case: \(body)")
+        let again = ThermoStore(link: FakeLink(), phone: FakePhone(), notifier: FakeNotifier(), storage: st)
+        check(again.baseKind == .ailink, "kind survives restart")
+    }
+
     // Three modes and the six-hour cook
-    @MainActor func cookStore(lastReadingAgo: TimeInterval, target: Double?) -> (ThermoStore, FakeLink, Storage) {
+    @MainActor func cookStore(lastReadingAgo: TimeInterval, target: Double?,
+                              notes: FakeNotifier? = nil) -> (ThermoStore, FakeLink, Storage) {
         let st = tempStorage()
         var saved = SavedState()
         saved.bases[baseA] = BaseRecord(name: "Base A", target: target, baseSound: true,
@@ -261,7 +322,7 @@ MainActor.assumeIsolated {
         }
         st.saveHistory(h, baseA)
         let l = FakeLink()
-        let m = ThermoStore(link: l, phone: FakePhone(), notifier: FakeNotifier(), storage: st)
+        let m = ThermoStore(link: l, phone: FakePhone(), notifier: notes ?? FakeNotifier(), storage: st)
         m.start()
         return (m, l, st)
     }
@@ -280,7 +341,7 @@ MainActor.assumeIsolated {
     check(fresh.route == .waiting, "connected but no reading yet: still waiting")
     freshLink.onEvent?(reading(55))
     check(fresh.route == .main && fresh.phase == .live, "first reading: main screen")
-    check(fresh.history.points.count > 20, "graph keeps the earlier readings")
+    check(fresh.history.points.count > 20, "graph keeps the earlier readings (\(fresh.history.points.count))")
 
     let (cold, coldLink, coldStorage) = cookStore(lastReadingAgo: 2 * 3600, target: 60)
     check(cold.route == .waiting && cold.target == 60, "opened 2 h later: waiting, target cached")
@@ -309,6 +370,79 @@ MainActor.assumeIsolated {
     ringing.refresh(at: Date().addingTimeInterval(20 * 60))
     check(ringing.route == .waiting, "after stop: waiting screen")
 
+    // The 20-second notification (in the background, re-armed with every reading)
+    let bgNotes = FakeNotifier()
+    let (bg, bgLink, bgStorage) = cookStore(lastReadingAgo: 0, target: 60, notes: bgNotes)
+    bgLink.onEvent?(.availability(.poweredOn)); bgLink.onEvent?(.phase(.connected))
+    bgLink.onEvent?(reading(50))
+    check(bgNotes.scheduled["forbindelse"] == nil, "nothing armed in the foreground")
+    bg.setActive(false)
+    let armed = bgNotes.scheduled["forbindelse"]
+    check(armed != nil && armed!.after > 19 && armed!.after <= 20, "armed 20 s after the last reading")
+    check(armed?.title == "Ingen nye målinger" && armed?.body == "Basen bipper ved 60°, hvis den er tændt.", "default text")
+    bgLink.onEvent?(.reading(Reading(time: Date(), internalC: 0, ambientC: nil), valid: false))
+    check(bgNotes.scheduled["forbindelse"]?.title == "Sonden sender ingen måling"
+          && bgNotes.scheduled["forbindelse"]?.body == "Er målingen færdig?", "probe silent text")
+    bgLink.onEvent?(reading(51))
+    check(bgNotes.scheduled["forbindelse"]?.title == "Ingen nye målinger", "re-armed on data")
+    bgLink.onEvent?(.phase(.searching))
+    check(bgNotes.scheduled["forbindelse"]?.title == "Forbindelsen til basen er tabt", "base gone text")
+    bg.setActive(true)
+    check(bgNotes.scheduled["forbindelse"] == nil, "cancelled when the app opens")
+
+    // "Afslut måling"
+    bgLink.onEvent?(.phase(.connected)); bgLink.onEvent?(reading(52))
+    check(bg.route == .main && bg.target == 60, "cooking")
+    bg.setActive(false)
+    bg.endCook()
+    check(bg.target == nil && bg.cookEnded && bg.route == .waiting, "ended: no target, waiting screen")
+    check(bgLink.sent.last?.targetC == nil, "base told at once when connected")
+    check(!bg.history.points.isEmpty, "finished curve kept for the graph")
+    check(bgNotes.scheduled["forbindelse"] == nil, "no silence notification after ending")
+    bgLink.onEvent?(.reading(Reading(time: Date(), internalC: 0, ambientC: nil), valid: false))
+    check(bg.route == .waiting, "probe in charger: stays waiting")
+    let reopenedEnded = ThermoStore(link: FakeLink(), phone: FakePhone(), notifier: FakeNotifier(), storage: bgStorage)
+    reopenedEnded.start()
+    check(reopenedEnded.route == .waiting && reopenedEnded.target == nil, "ended cook survives a restart")
+    bgLink.onEvent?(reading(21, 1))
+    check(bg.route == .main && !bg.cookEnded && bg.history.points.count == 1 && bg.target == nil, "next reading: fresh cook")
+
+    let (offline, offLink, _) = cookStore(lastReadingAgo: 0, target: 60)
+    offLink.onEvent?(.availability(.poweredOn)); offLink.onEvent?(.phase(.connected)); offLink.onEvent?(reading(50))
+    offLink.onEvent?(.phase(.searching))
+    offline.endCook()
+    check(offline.route == .waiting && offline.target == nil, "ended without contact")
+    offLink.onEvent?(.phase(.connected))
+    check(offLink.sent.last?.targetC == nil, "base gets no target at the next connect")
+
+    // Holding the base: only while the app is open or a cook is going on
+    let (hold, holdLink, _) = cookStore(lastReadingAgo: 0, target: 60)
+    holdLink.onEvent?(.availability(.poweredOn))
+    check(holdLink.connects.count == 1, "connects when open")
+    holdLink.onEvent?(.phase(.connected)); holdLink.onEvent?(reading(50))
+    hold.setActive(false)
+    check(holdLink.disconnects == 0 && hold.cookActive, "cook with target: holds the base in the background")
+    hold.refresh(at: Date().addingTimeInterval(3 * 3600))
+    check(holdLink.disconnects == 0, "still holds after 3 h without data (long cook safe)")
+    hold.endCook()
+    check(holdLink.disconnects == 1 && !hold.cookActive, "ended in the background: base released")
+    holdLink.onEvent?(.availability(.poweredOn))
+    check(holdLink.connects.count == 1, "released base is not reconnected in the background")
+    hold.setActive(true)
+    check(holdLink.connects.count == 2, "opening the app connects again")
+
+    let (look, lookLink, _) = cookStore(lastReadingAgo: 0, target: nil)
+    lookLink.onEvent?(.availability(.poweredOn)); lookLink.onEvent?(.phase(.connected)); lookLink.onEvent?(reading(21))
+    look.setActive(false)
+    check(lookLink.disconnects == 0, "no target, fresh data: still a cook")
+    look.refresh(at: Date().addingTimeInterval(16 * 60))
+    check(lookLink.disconnects == 1, "no target, 15 min without data: base released")
+
+    let (open, openLink, _) = cookStore(lastReadingAgo: 0, target: nil)
+    openLink.onEvent?(.availability(.poweredOn)); openLink.onEvent?(.phase(.connected))
+    open.refresh(at: Date().addingTimeInterval(16 * 60))
+    check(openLink.disconnects == 0, "app open: always holds")
+
     // Migration from version 1
     for (id, real) in [(baseA, true), ("4F2A", false)] {
         let st = tempStorage()
@@ -324,5 +458,47 @@ MainActor.assumeIsolated {
         check(real ? m.savedBase?.id == id : (m.savedBase == nil && m.state.activeDemo == id), "real vs demo base (\(id))")
         check(st.defaults.data(forKey: "indstillinger") == nil, "old key removed")
     }
+}
+
+// AiLink probe case (AIBBQ): vectors from a real case and the vendor library.
+do {
+    func h(_ s: String) -> [UInt8] { s.split(separator: " ").map { UInt8($0, radix: 16)! } }
+    let mac = h("E8 AA 00 ED B6 01"), cid = h("00 55")
+    check(AiLink.tea16((0..<16).map { UInt8(truncatingIfNeeded: $0 * 17 + 3) })
+          == h("75 7D 72 DD 90 75 14 F8 BC 6A 85 03 C6 68 D8 1F"), "TEA matches vendor library")
+    check(AiLink.tea16(h("E9 B9 F7 10 69 A6 23 CA E8 AB D0 33 5C 72 5B A6"))
+          == h("82 45 8E 4A 3D 65 80 4D 33 16 7E 71 F3 85 96 BA"), "TEA matches case answer 1")
+    check(AiLink.tea16(h("6F 0C 72 5B E5 74 65 51 A9 73 AF 14 AA 67 04 B7"))
+          == h("F3 2C F6 57 49 B6 72 A2 C7 82 D8 31 AE EA 9A 13"), "TEA matches case answer 2")
+    check(AiLink.handshake(0x23, h("E9 B9 F7 10 69 A6 23 CA E8 AB D0 33 5C 72 5B A6")).last == 0x3E, "handshake checksum")
+    check(AiLink.versionQuery == h("A6 01 46 47 6A"), "version query")
+    check(AiLink.a7([1, 1], cid: cid, mac: mac) == h("A7 00 55 02 E8 FE 3D 7A"), "A7 frame")
+    let st = AiLink.decode(h("A7 00 55 19 EB FE 00 B9 D3 54 EA E7 03 47 FC 09 3B 13 B2 BC B7 4D 16 00 62 B9 B7 54 EC 3F 7A"), cid: cid, mac: mac)
+    check(st == .status(.init(caseBattery: 100, caseCharging: false,
+                              probes: [.init(foodC: 25, ambientC: nil, battery: 99)])), "status decoded: \(st)")
+    if case .status(let s) = AiLink.decode(h("A7 00 55 19 EB FE 00 B9 D3 54 EA E7 03 47 FC 09 3B 13 B2 BC B7 4E 16 00 62 B9 B7 54 EC 40 7A"), cid: cid, mac: mac) {
+        check(s.probes.first?.foodC == 26, "26 degrees")
+    } else { check(false, "second status") }
+    check(AiLink.decode(h("A7 00 55 19 EB FE 00 B9 D3 54 EA E7 03 47 FC 09 3B 13 B2 BC B7 4E 16 00 62 B9 B7 54 EC 41 7A"), cid: cid, mac: mac) == .invalid, "bad checksum rejected")
+    check(AiLink.decode(h("A6 17 46 00 42 54 32 34 48 31 53 31 2E 30 2E 30 5F 30 31 32 33 31 31 31 32 FC 6A"), cid: cid, mac: mac) == .version("BT24H1S1.0.0_01231112"), "version")
+    check(AiLink.decode(h("A6 02 37 00 39 6A"), cid: cid, mac: mac) == .other, "time ack")
+    check(AiLink.decode(AiLink.a6([0x38, 0x01]), cid: cid, mac: mac) == .timeRequest, "time request")
+    if case .challenge(let c) = AiLink.decode(h("A6 11 23 C9 2C CB 63 23 D6 3F 58 54 B9 E5 30 A2 CC AF 47 6D"), cid: cid, mac: mac) {
+        check(AiLink.handshake(0x24, AiLink.tea16(c)) == h("A6 11 24 AB 4D D0 8C 37 8E 0C 22 57 AA A8 A9 B9 62 BD 6B 11"), "reply as sent in test")
+    } else { check(false, "challenge") }
+    let block = h("00 55 00 03 00 01 E8 AA 00 ED B6 01")
+    check(AiLink.advert([0x49, 0x6E] + block) == .init(cid: cid, mac: mac), "advert with company id")
+    check(AiLink.advert(block) == .init(cid: cid, mac: mac), "advert without company id")
+    check(AiLink.advert(h("00 3F 00 03 00 01 E8 AA 00 ED B6 01")) == nil, "bare probe not a case")
+    var asm = AiLink.Assembler()
+    let whole = h("A7 00 55 19 EB FE 00 B9 D3 54 EA E7 03 47 FC 09 3B 13 B2 BC B7 4D 16 00 62 B9 B7 54 EC 3F 7A")
+    check(asm.add(Array(whole[0..<20])).isEmpty, "half a frame waits")
+    check(asm.add(Array(whole[20...]) + h("A6 02 37 00 39 6A") + [0xA6]) == [whole, h("A6 02 37 00 39 6A")], "frames rebuilt and split")
+    check(asm.add(h("11 23") + Array(repeating: 1, count: 17)).count == 1, "handshake frame (no end byte)")
+    check(asm.add([0x00, 0x13] + h("A6 01 46 47 6A")) == [h("A6 01 46 47 6A")], "junk skipped")
+    check(AiLink.temperature(0x40, 5) == -5 && AiLink.temperature(0x80, 212) == 100, "sign and fahrenheit")
+    var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: "Europe/Copenhagen")!
+    let d = cal.date(from: DateComponents(year: 2026, month: 12, day: 23, hour: 20, minute: 6, second: 31))!
+    check(AiLink.syncTime(d, calendar: cal) == h("A6 08 37 1A 0C 17 14 06 1F 03 B8 6A"), "time sync frame as sent in test")
 }
 print(failures == 0 ? "ALL OK" : "\(failures) failures")

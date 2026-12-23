@@ -7,6 +7,7 @@ struct MainScreen: View {
     let openSettings: () -> Void
 
     @State private var editing: Int?
+    @State private var confirmEnd = false
     @State private var lastPill = Pill(text: "")
     @Environment(\.openURL) private var openURL
 
@@ -18,6 +19,7 @@ struct MainScreen: View {
                     .frame(height: 44)
                 Spacer(minLength: 8)
                 FormField(store: store, size: field, openSystemSettings: openSystemSettings)
+                    .overlay(alignment: .bottom) { endCookLink.offset(y: 30) }
                 Spacer(minLength: 8)
                 shortcuts
                     .frame(width: field)
@@ -34,6 +36,7 @@ struct MainScreen: View {
         .background(Color.bg.ignoresSafeArea())
         .overlay { AlarmCard(store: store) }
         .overlay { EditShortcutSheet(store: store, editing: $editing) }
+        .overlay { endCookSheet }
         .onChange(of: store.pill) { _, new in if let new { lastPill = new } }
         // A small "no" when the target can't change without contact.
         .sensoryFeedback(.warning, trigger: store.refusals)
@@ -47,8 +50,10 @@ struct MainScreen: View {
             HStack(spacing: 0) {
                 soundButton(.phone, on: store.phoneSound, pending: false,
                             label: "Lyd på telefonen, når målet nås", action: { store.togglePhoneSound() })
-                soundButton(.base, on: store.baseSound, pending: store.baseSettingPending,
-                            label: "Bip på basen, når målet nås", action: { store.toggleBaseSound() })
+                if store.baseHasAlarm {
+                    soundButton(.base, on: store.baseSound, pending: store.baseSettingPending,
+                                label: "Bip på basen, når målet nås", action: { store.toggleBaseSound() })
+                }
             }
             .padding(.leading, -12)
             .opacity(hasTarget ? 1 : 0)
@@ -118,6 +123,73 @@ struct MainScreen: View {
         }
         .padding(.horizontal, 24)
         .animation(.easeInOut(duration: 0.3), value: store.lowBatteryText)
+    }
+
+    // MARK: Ending a cook
+
+    /// Offered when data has stopped: the moment the probe goes back in the base.
+    private var endCookLink: some View {
+        let shown = (store.phase == .stale || store.probeSilent) && store.alarm != .ringing
+        return Button { confirmEnd = true } label: {
+            Text("Afslut måling")
+                .font(.sora(14, .semibold))
+                .foregroundStyle(Color.inkSecondary)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+        .opacity(shown ? 1 : 0)
+        .allowsHitTesting(shown)
+        .accessibilityHidden(!shown)
+        .animation(.easeInOut(duration: 0.4), value: shown)
+    }
+
+    /// Says what the app does, not what the base will do: the app can't vouch for that.
+    private var endCookSheet: some View {
+        let connected = store.linkPhase == .connected
+        return BottomSheet(isPresented: confirmEnd, topPadding: 28, onDismiss: { confirmEnd = false }) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Afslut målingen?")
+                    .font(.sora(22, .semibold))
+                    .foregroundStyle(Color.ink)
+                Text(!store.baseHasAlarm
+                     ? "Appen fjerner målet."
+                     : connected
+                     ? "Appen fjerner målet og giver basen besked."
+                     : "Appen fjerner målet og giver basen besked, næste gang den har forbindelse. Indtil da kan basen bippe, hvis den er tændt.")
+                    .font(.sora(15))
+                    .lineSpacing(22 - 15 * 1.26)
+                    .foregroundStyle(Color.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 12) {
+                    Button { confirmEnd = false } label: {
+                        Text("Annullér")
+                            .font(.sora(15, .semibold))
+                            .foregroundStyle(Color.ink)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 54)
+                            .background(Capsule().fill(Color.quiet))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(PressStyle())
+                    Button {
+                        confirmEnd = false
+                        store.endCook()
+                    } label: {
+                        Text("Afslut")
+                            .font(.sora(15, .semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 54)
+                            .background(Capsule().fill(Color.ink))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(PressStyle())
+                }
+                .padding(.top, 12)
+            }
+        }
     }
 
     // MARK: Shortcuts

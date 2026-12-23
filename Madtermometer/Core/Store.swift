@@ -21,7 +21,8 @@ protocol Notifying: AnyObject {
     func postAlarm(title: String, withSound: Bool)
     func cancelAlarm()
     /// An ordinary notification, now or after a delay. Same id replaces.
-    func postInfo(id: String, title: String, body: String, after: TimeInterval)
+    /// `offerEndCook` adds an "Afslut måling" button that works from the lock screen.
+    func postInfo(id: String, title: String, body: String, after: TimeInterval, offerEndCook: Bool)
     func cancelInfo(id: String)
 }
 
@@ -47,7 +48,8 @@ struct Pill: Equatable {
 enum Timing {
     /// No reading for this long: grey and still.
     static let staleAfter: TimeInterval = 5
-    /// Then a line about who can still give an alarm.
+    /// Then a line about who can still give an alarm, and (in the background) a notification:
+    /// this is not a short drop.
     static let noticeAfter: TimeInterval = 20
     /// Then the waiting screen. The target stays cached.
     static let forgetAfter: TimeInterval = 15 * 60
@@ -55,8 +57,6 @@ enum Timing {
     static let cookLifetime: TimeInterval = History.keep
     /// Connected but the probe sends nothing usable (e.g. in its charger).
     static let probeSilentAfter: TimeInterval = 8
-    /// Background notification when the base has been gone this long.
-    static let lostNotificationAfter: TimeInterval = 30
     static let searchText1: TimeInterval = 3
     static let searchText2: TimeInterval = 15
     static let pill: TimeInterval = 2.6
@@ -127,10 +127,15 @@ final class ThermoStore {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var lastHistorySave = Date()
     @ObservationIgnored private var batteryWarned: Set<String> = []
+    /// The app is keeping (or trying to keep) a connection to the saved base.
+    @ObservationIgnored private var holdingBase = false
+    /// Why data stopped, as far as the app knows; picks the notification's text.
+    @ObservationIgnored private var silence: Silence = .unknown
+    private enum Silence { case unknown, baseGone, probeSilent }
     /// Breathing playback rate goal (1 = 3.4 s), read by the form every frame.
     @ObservationIgnored private(set) var breathRate: Double = 1
 
-    private static let lostID = "forbindelse"
+    private static let silenceID = "forbindelse"
 
     init(link: BaseLink, phone: PhoneAlarm, notifier: Notifying, storage: Storage = .standard) {
         self.link = link
@@ -166,7 +171,8 @@ final class ThermoStore {
     /// or an alarm that hasn't been stopped), and the waiting screen (everything else).
     var route: Route {
         if savedBase == nil || inSetup { return .setup }
-        return hasRecentData || alarm == .ringing ? .main : .waiting
+        if alarm == .ringing { return .main }
+        return hasRecentData && !cookEnded ? .main : .waiting
     }
     enum Route { case setup, main, waiting }
 
@@ -180,7 +186,12 @@ final class ThermoStore {
     }
 
     var target: Double? { activeRecord?.target }
-    var baseSound: Bool { activeRecord?.baseSound ?? true }
+    /// The cook was ended with "Afslut måling" and no new one has started.
+    var cookEnded: Bool { activeRecord?.cookEnded == true }
+    var baseKind: BaseKind { activeRecord?.kind ?? .temprobe }
+    /// Whether the base can beep at a target the app sets.
+    var baseHasAlarm: Bool { baseKind.hasBaseAlarm }
+    var baseSound: Bool { baseHasAlarm && (activeRecord?.baseSound ?? true) }
     var phoneSound: Bool { state.phoneSound }
     var shortcuts: [Shortcut] { state.shortcuts }
     var demoMode: Bool { state.demo }
@@ -359,6 +370,7 @@ final class ThermoStore {
     }
 
     func toggleBaseSound() {
+        guard baseHasAlarm else { return }
         // Changes what the base holds, so it needs contact while a target is set.
         guard canChangeTarget || target == nil else {
             refuseTargetChange()
@@ -438,6 +450,7 @@ final class ThermoStore {
         DiagnosticsLog.shared.add(active ? "Appen er åben" : "Appen er i baggrunden")
         if active {
             notifier.cancelAlarm()
+            notifier.cancelInfo(id: Self.silenceID)
             if alarm == .ringing, phoneSound, !phone.isRinging { phone.startRinging() }
             refreshNotificationPermission()
             tick()
@@ -445,7 +458,38 @@ final class ThermoStore {
             if alarm == .ringing {
                 notifier.postAlarm(title: alarmTitle, withSound: phoneSound && !phone.isRinging)
             }
+            silence = linkPhase != .connected ? .baseGone : probeSilent ? .probeSilent : .unknown
+            armSilenceNotification()
             saveHistory()
+            applyConnectionPolicy()
+        }
+    }
+
+    // MARK: - Holding the base
+
+    /// A cook is going on: a target is set, or data arrived in the last 15 minutes,
+    /// and it hasn't been ended. A target keeps it going until "Afslut måling" or
+    /// six hours without data, so a long cook is never dropped.
+    var cookActive: Bool {
+        savedBase != nil && !cookEnded && (target != nil || hasRecentData)
+    }
+
+    /// The base may only take one phone at a time, so the app holds it only while it's
+    /// open or a cook is going on. Otherwise it lets go, so another phone can use it.
+    private var shouldHoldBase: Bool {
+        savedBase != nil && !inSetup && (appActive || cookActive)
+    }
+
+    private func applyConnectionPolicy() {
+        guard let base = savedBase, !inSetup else { return }
+        if shouldHoldBase, !holdingBase {
+            holdingBase = true
+            DiagnosticsLog.shared.add("Holder basen")
+            if bluetooth == .poweredOn { link.connect(to: base.id) } else { link.activate() }
+        } else if !shouldHoldBase, holdingBase {
+            holdingBase = false
+            DiagnosticsLog.shared.add("Frigiver basen (ingen måling i gang)")
+            link.disconnect()
         }
     }
 
@@ -487,7 +531,10 @@ final class ThermoStore {
         case .availability(let a):
             bluetooth = a
             if inSetup { setupAvailabilityChanged() }
-            else if a == .poweredOn, let base = savedBase { link.connect(to: base.id) }
+            else if a == .poweredOn, shouldHoldBase, let base = savedBase {
+                holdingBase = true
+                link.connect(to: base.id)
+            }
             refresh()
 
         case .discovered(let list):
@@ -508,7 +555,6 @@ final class ThermoStore {
             if p == .connected {
                 expireOldCook(now: Date())
                 connectedSince = Date()
-                notifier.cancelInfo(id: Self.lostID)
                 if !wasConnected {
                     syncBase(force: true)
                     if baseStopPending {
@@ -519,7 +565,10 @@ final class ThermoStore {
             } else {
                 connectedSince = nil
                 targetAcknowledged = false
-                if wasConnected, p == .searching { scheduleLostNotification() }
+                if wasConnected, p == .searching {
+                    silence = .baseGone
+                    armSilenceNotification()
+                }
             }
             if inSetup, setupStep == .connecting, p == .incompatible, let id = selectedBaseID {
                 failedBaseIDs.insert(id)
@@ -528,7 +577,22 @@ final class ThermoStore {
             refresh()
 
         case .reading(let r, let valid):
-            guard valid else { return }
+            guard valid else {
+                // The base is there but the probe measures nothing (e.g. in its charger).
+                if silence != .probeSilent {
+                    silence = .probeSilent
+                    armSilenceNotification()
+                }
+                refresh()
+                return
+            }
+            if cookEnded {
+                // A new cook after "Afslut måling": fresh graph.
+                DiagnosticsLog.shared.add("Ny måling startet")
+                history = History()
+                updateActiveRecord { $0.cookEnded = nil }
+            }
+            silence = .unknown
             latest = r
             latestFromLink = true
             dataSince = Date()
@@ -537,6 +601,7 @@ final class ThermoStore {
             refresh()
             if inSetup, setupStep == .connecting { finishSetupSoon() }
             evaluateAlarm()
+            armSilenceNotification()
 
         case .batteries(let b):
             batteries = b
@@ -583,11 +648,54 @@ final class ThermoStore {
         return "Telefonen kan ikke give besked uden forbindelse"
     }
 
-    private func scheduleLostNotification() {
-        guard target != nil, savedBase != nil else { return }
-        DiagnosticsLog.shared.add("Forbindelsen er tabt; besked om 30 s, hvis den ikke kommer igen")
-        notifier.postInfo(id: Self.lostID, title: "Forbindelsen til basen er tabt",
-                          body: outageText + ".", after: Timing.lostNotificationAfter)
+    /// The "this is not a short drop" notification, 20 s after the last valid reading.
+    /// While the app is in the background it is re-armed with every reading, so it fires
+    /// however the data stops, even if iOS never tells the app. Its text follows what the
+    /// app has learned (base gone, probe silent). Only while a target is set.
+    private func armSilenceNotification() {
+        guard !appActive, target != nil, savedBase != nil, !cookEnded else {
+            notifier.cancelInfo(id: Self.silenceID)
+            return
+        }
+        let after = Timing.noticeAfter - Date().timeIntervalSince(dataSince)
+        guard after > 0.5 else { return } // That moment has passed.
+        let title: String, body: String
+        switch silence {
+        case .probeSilent:
+            title = "Sonden sender ingen måling"
+            body = "Er målingen færdig?"
+        case .baseGone:
+            title = "Forbindelsen til basen er tabt"
+            body = (baseKind.offWhenProbeDocked ? "Ligger sonden i basen? " : "") + outageText + "."
+        case .unknown:
+            title = "Ingen nye målinger"
+            body = outageText + "."
+        }
+        if silence != .unknown { DiagnosticsLog.shared.add("Besked om \(Int(after)) s: \(title)") }
+        notifier.postInfo(id: Self.silenceID, title: title, body: body, after: after, offerEndCook: true)
+    }
+
+    // MARK: - Ending a cook
+
+    /// "Afslut måling": the cook is done. The target goes (the base is told now, or at the
+    /// next connect) and the waiting screen follows. The finished curve stays viewable;
+    /// the next cook's first reading starts a fresh graph. Nothing old comes back.
+    func endCook() {
+        DiagnosticsLog.shared.add("Måling afsluttet\(linkPhase == .connected ? "" : " uden forbindelse")")
+        if alarm == .ringing {
+            silencePhoneAndNotifications()
+            if linkPhase == .connected { link.stopBeep() } else { baseStopPending = baseSound }
+        }
+        alarm = .idle
+        updateActiveRecord {
+            $0.target = nil
+            $0.cookEnded = true
+            $0.lastUsed = Date()
+        }
+        syncBase()
+        notifier.cancelInfo(id: Self.silenceID)
+        saveHistory()
+        refresh()
     }
 
     private func checkBatteries() {
@@ -597,7 +705,7 @@ final class ThermoStore {
                 if !batteryWarned.contains(key) {
                     batteryWarned.insert(key)
                     notifier.postInfo(id: "battery-\(key)", title: "Lavt batteri i \(name)",
-                                      body: "Der er \(level) % tilbage.", after: 0)
+                                      body: "Der er \(level) % tilbage.", after: 0, offerEndCook: false)
                 }
             } else if level > lowBatteryLimit + 5 {
                 // Readings wobble a few percent; only re-arm the warning well above the limit.
@@ -667,6 +775,7 @@ final class ThermoStore {
             text = outageText
         }
         if text != notice { notice = text }
+        if shouldHoldBase != holdingBase { applyConnectionPolicy() }
     }
 
     /// After six hours without data the cook is over: the cached target is dropped
@@ -764,14 +873,19 @@ final class ThermoStore {
     private func activate(_ base: DiscoveredBase) {
         var record = state.bases[base.id] ?? BaseRecord(name: base.name)
         record.lastUsed = Date()
+        record.kind = base.kind == .temprobe ? nil : base.kind
+        // Setup already brought readings: an ended cook gives way to a fresh one.
+        let freshCook = record.cookEnded == true
+        record.cookEnded = nil
         var s = state
         s.bases[base.id] = record
         s.activeBaseID = base.id
         state = s
-        var merged = storage.loadHistory(base.id)
+        var merged = freshCook ? History() : storage.loadHistory(base.id)
         for r in history.points { merged.append(r) }
         history = merged
         saveHistory()
+        holdingBase = true
         syncBase(force: true)
     }
 
@@ -820,7 +934,8 @@ final class ThermoStore {
 
     private func resetLive() {
         if alarm == .ringing { silencePhoneAndNotifications() }
-        notifier.cancelInfo(id: Self.lostID)
+        notifier.cancelInfo(id: Self.silenceID)
+        holdingBase = false
         alarm = .idle
         inSetup = false
         latest = nil

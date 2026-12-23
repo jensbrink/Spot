@@ -11,10 +11,19 @@ final class Notifier: NSObject, Notifying, UNUserNotificationCenterDelegate {
 
     /// Tapping the alarm notification opens the app and stops the sound.
     var onAlarmTapped: (@MainActor () -> Void)?
+    /// "Afslut måling" on a notification: ends the cook without opening the app.
+    var onEndCook: (@MainActor () -> Void)?
+
+    nonisolated private static let endCookAction = "afslut-maaling"
+    nonisolated private static let endCookCategory = "ingen-maalinger"
 
     override init() {
         super.init()
         center.delegate = self
+        let end = UNNotificationAction(identifier: Self.endCookAction, title: "Afslut måling", options: [])
+        center.setNotificationCategories([
+            UNNotificationCategory(identifier: Self.endCookCategory, actions: [end], intentIdentifiers: [], options: []),
+        ])
     }
 
     func currentPermission(_ done: @escaping (NotificationPermission) -> Void) {
@@ -61,11 +70,12 @@ final class Notifier: NSObject, Notifying, UNUserNotificationCenterDelegate {
         center.removeDeliveredNotifications(withIdentifiers: alarmIDs)
     }
 
-    func postInfo(id: String, title: String, body: String, after: TimeInterval) {
+    func postInfo(id: String, title: String, body: String, after: TimeInterval, offerEndCook: Bool) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         content.sound = .default
+        if offerEndCook { content.categoryIdentifier = Self.endCookCategory }
         let trigger = after > 0 ? UNTimeIntervalNotificationTrigger(timeInterval: after, repeats: false) : nil
         center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
     }
@@ -88,8 +98,12 @@ final class Notifier: NSObject, Notifying, UNUserNotificationCenterDelegate {
                                             didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
         let isAlarm = response.notification.request.identifier.hasPrefix("alarm")
+        let endCook = response.actionIdentifier == Self.endCookAction
         DispatchQueue.main.async {
-            if isAlarm { MainActor.assumeIsolated { self.onAlarmTapped?() } }
+            MainActor.assumeIsolated {
+                if isAlarm { self.onAlarmTapped?() }
+                if endCook { self.onEndCook?() }
+            }
             completionHandler()
         }
     }

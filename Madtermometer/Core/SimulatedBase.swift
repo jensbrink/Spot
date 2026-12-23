@@ -27,11 +27,12 @@ final class SimulatedBase: BaseLink {
     private(set) var isBeeping = false
     private(set) var note = ""
 
-    struct Fake { let id: String; let strength: Double; let appearsAfter: Double; let broken: Bool }
+    struct Fake { let id: String; let strength: Double; let appearsAfter: Double; let broken: Bool; var kind = BaseKind.temprobe }
     @ObservationIgnored let fakes = [
         Fake(id: "4F2A", strength: 0.9, appearsAfter: 1.3, broken: false),
         Fake(id: "91C0", strength: 0.55, appearsAfter: 2.6, broken: true),
-        Fake(id: "07BE", strength: 0.2, appearsAfter: 3.8, broken: false),
+        // Behaves like an AiLink case: the app sets no alarm on it.
+        Fake(id: "07BE", strength: 0.2, appearsAfter: 3.8, broken: false, kind: .ailink),
     ]
 
     @ObservationIgnored private var availability: BluetoothAvailability = .unknown
@@ -175,7 +176,7 @@ final class SimulatedBase: BaseLink {
             if visible.count != announced {
                 announced = visible.count
                 onEvent?(.discovered(visible.map {
-                    DiscoveredBase(id: $0.id, name: "Base \($0.id)", strength: $0.strength)
+                    DiscoveredBase(id: $0.id, name: "Base \($0.id)", strength: $0.strength, kind: $0.kind)
                 }))
             }
         }

@@ -123,40 +123,35 @@ struct History: Codable {
         if !run.isEmpty { result.append(run) }
         return result
     }
-
-    /// Average internal temperature in [from, to), or nil when there are no points.
-    func average(from: Date, to: Date) -> Double? {
-        // Points are sorted: find the first one in range by binary search.
-        var lo = 0, hi = points.count
-        while lo < hi {
-            let mid = (lo + hi) / 2
-            if points[mid].time < from { lo = mid + 1 } else { hi = mid }
-        }
-        var sum = 0.0, n = 0
-        var i = lo
-        while i < points.count, points[i].time < to {
-            sum += points[i].internalC
-            n += 1
-            i += 1
-        }
-        return n > 0 ? sum / Double(n) : nil
-    }
 }
 
-/// Scrubbing moves in whole-minute steps, so every step has its own clock time.
-enum ScrubStep {
-    static func length(window: TimeInterval) -> TimeInterval {
-        switch window {
-        case ...3600: return 60
-        case ...(3 * 3600): return 120
-        default: return 300
+extension History {
+    /// Exactly what the graph draws: runs of 15-second points in the window (plus the one
+    /// just before it), the last run ending at the newest raw reading. Curve and scrubbing
+    /// both use this, so every drawn point can be scrubbed and nothing else can.
+    func drawnRuns(from start: Date, to end: Date, latest: Reading?) -> [[Reading]] {
+        var runs = segments(from: start, to: end)
+        if let r = latest, var run = runs.last, let last = run.last,
+           r.time > last.time, r.time <= end, r.time.timeIntervalSince(last.time) <= Self.gap {
+            run.append(r)
+            runs[runs.count - 1] = run
         }
+        return runs
     }
 
-    /// The step (locked to the clock) that contains `t`.
-    static func start(of t: Date, window: TimeInterval) -> Date {
-        let len = length(window: window)
-        return Date(timeIntervalSince1970: (t.timeIntervalSince1970 / len).rounded(.down) * len)
+    /// The drawn point closest in time to `t`, among those inside the window.
+    static func nearest(to t: Date, in runs: [[Reading]], from start: Date) -> Reading? {
+        let points = runs.joined().filter { $0.time >= start }
+        guard !points.isEmpty else { return nil }
+        var lo = 0, hi = points.count - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if points[mid].time < t { lo = mid + 1 } else { hi = mid }
+        }
+        if lo > 0, abs(points[lo - 1].time.timeIntervalSince(t)) <= abs(points[lo].time.timeIntervalSince(t)) {
+            return points[lo - 1]
+        }
+        return points[lo]
     }
 }
 

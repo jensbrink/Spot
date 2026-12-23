@@ -15,12 +15,26 @@ struct Batteries: Equatable {
     var base: Int?
 }
 
+/// Which kind of thermometer a base is. They differ in what they can do.
+enum BaseKind: String, Codable {
+    /// Temprobe BBQB1: has its own alarm, readings in tenths.
+    case temprobe
+    /// AiLink probe case (AIBBQ app): no alarm the app can set, whole degrees,
+    /// and Bluetooth goes off when the probe is back in the case.
+    case ailink
+
+    var hasBaseAlarm: Bool { self == .temprobe }
+    var wholeDegrees: Bool { self == .ailink }
+    var offWhenProbeDocked: Bool { self == .ailink }
+}
+
 /// A base found while scanning during first start.
 struct DiscoveredBase: Identifiable, Equatable {
     var id: String
     var name: String
     /// Signal strength, 0 (weak) to 1 (strong).
     var strength: Double
+    var kind: BaseKind = .temprobe
 }
 
 struct SavedBase: Codable, Equatable {
@@ -75,6 +89,14 @@ enum Format {
         let f = DateFormatter()
         f.locale = Locale(identifier: "da_DK")
         f.dateFormat = "HH.mm"
+        return f.string(from: date)
+    }
+
+    /// With seconds, for reading single points in the graph: 19.12.45
+    static func clockSeconds(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "da_DK")
+        f.dateFormat = "HH.mm.ss"
         return f.string(from: date)
     }
 

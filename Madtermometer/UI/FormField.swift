@@ -347,7 +347,8 @@ struct FormField: View {
         case .bluetoothOff: return "Bluetooth er slået fra"
         case .noPermission: return "Appen kan ikke bruge Bluetooth"
         case .searching:
-            return store.searchStage == 2 ? "Søger stadig. Er basen tændt?"
+            return store.searchStage == 2
+                ? (store.baseKind.offWhenProbeDocked ? "Søger stadig. Ligger sonden i basen?" : "Søger stadig. Er basen tændt?")
                 : store.searchStage == 1 ? "Søger efter basen" : ""
         default: return ""
         }

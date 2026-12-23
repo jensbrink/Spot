@@ -3,7 +3,7 @@ import SwiftUI
 /// The cook's temperatures over the chosen window (1 hour by default).
 /// - A gentle curve through 15-second averages; gaps are breaks.
 /// - The target as a dotted line, or a quiet 50° (120 °F) reference when there's no target.
-/// - Touch and drag to read a temperature at a time, in whole-minute steps.
+/// - Touch and drag to read any drawn point: its temperature and time.
 /// - Tap the time labels to choose 30 min, 1, 3 or 6 hours.
 struct TimeSeriesView: View {
     let store: ThermoStore
@@ -22,9 +22,10 @@ struct TimeSeriesView: View {
     @State private var scrubTick = 0
 
     private struct Scrub: Equatable {
+        /// The window's end, frozen while the finger is down.
         var end: Date
-        var x: CGFloat
-        var step: Date?
+        /// The drawn point under the finger.
+        var point: Reading?
     }
 
     /// y = 100 − 0.92 × degrees, as in the mockup (110 pt high, baseline at 100).
@@ -44,8 +45,9 @@ struct TimeSeriesView: View {
             VStack(spacing: 6) {
                 GeometryReader { geo in
                     ZStack(alignment: .topLeading) {
+                        reference(dimmed: scrub != nil) // behind the curve
                         CurveCanvas(store: store, start: start, end: end)
-                        marks(dimmed: scrub != nil)
+                        targetMark(dimmed: scrub != nil)
                         if let scrub {
                             scrubLayer(scrub, start: start, end: end, width: geo.size.width)
                         }
@@ -66,13 +68,14 @@ struct TimeSeriesView: View {
 
     private func currentEnd(_ now: Date) -> Date { max(now, store.latest?.time ?? now) }
 
-    // MARK: Target or reference line
+    // MARK: Target and reference lines
 
-    @ViewBuilder
-    private func marks(dimmed: Bool) -> some View {
-        let target = showsTarget ? store.target : nil
-        // Target: dotted line and its number, moving with the ring's spring.
-        ZStack(alignment: .topLeading) {
+    private var shownTarget: Double? { showsTarget ? store.target : nil }
+
+    private func targetMark(dimmed: Bool) -> some View {
+        let target = shownTarget
+        return ZStack(alignment: .topLeading) {
+            // Dotted line and its number, moving with the ring's spring.
             Text(target.map { store.unit.label($0) } ?? "")
                 .font(.sora(15, .semibold))
                 .foregroundStyle(Color.ink)
@@ -87,10 +90,13 @@ struct TimeSeriesView: View {
         .opacity(target == nil ? 0 : dimmed ? 0.3 : 1)
         .animation(store.dragging ? nil : .mark, value: Self.y(target ?? 0))
         .animation(.easeInOut(duration: 0.3), value: target == nil)
+    }
 
-        // Without a target: a quiet reference so the curve can be read.
+    /// Without a target: a quiet line at 50 °C (120 °F), so the curve can be read.
+    private func reference(dimmed: Bool) -> some View {
         let refC = store.unit == .fahrenheit ? store.unit.toCelsius(120) : 50
-        ZStack(alignment: .topTrailing) {
+        let target = shownTarget
+        return ZStack(alignment: .topTrailing) {
             Text(store.unit.label(refC))
                 .font(.sora(11))
                 .foregroundStyle(Color.inkSecondary)
@@ -112,14 +118,14 @@ struct TimeSeriesView: View {
         DragGesture(minimumDistance: 0)
             .onChanged { v in
                 if choosing { close() }
-                var s = scrub ?? Scrub(end: end, x: v.location.x)
-                s.x = min(max(v.location.x, Self.inset), width - Self.inset)
-                let step = ScrubStep.start(of: time(at: s.x, width: width, start: start, end: s.end),
-                                           window: window)
-                if step != s.step {
-                    if s.step != nil { scrubTick += 1 }
-                    s.step = step
-                }
+                var s = scrub ?? Scrub(end: end)
+                let t = time(at: v.location.x, width: width, start: start, end: s.end)
+                let runs = store.history.drawnRuns(from: start, to: s.end, latest: store.latest)
+                let point = History.nearest(to: t, in: runs, from: start)
+                // A notch each new minute: felt, but not a buzz at every 15-second point.
+                let minute = { (r: Reading?) in r.map { Int($0.time.timeIntervalSince1970 / 60) } }
+                if s.point != nil, minute(point) != minute(s.point) { scrubTick += 1 }
+                s.point = point
                 scrub = s
             }
             .onEnded { _ in
@@ -136,27 +142,26 @@ struct TimeSeriesView: View {
         Self.inset + CGFloat(t.timeIntervalSince(start) / end.timeIntervalSince(start)) * (width - 2 * Self.inset)
     }
 
-    /// A thin vertical line, a dot on the curve, and "54,3° · 18.47" above.
+    /// A thin vertical line, a dot on the drawn point, and "54,3° · 18.47.30" above.
+    @ViewBuilder
     private func scrubLayer(_ s: Scrub, start: Date, end: Date, width: CGFloat) -> some View {
-        let stepStart = s.step ?? start
-        let len = ScrubStep.length(window: window)
-        let mid = stepStart.addingTimeInterval(len / 2)
-        let value = store.history.average(from: stepStart, to: stepStart.addingTimeInterval(len))
-        let cx = min(max(x(at: mid, width: width, start: start, end: end), Self.inset), width - Self.inset)
-        let label = value.map { "\(Self.oneDecimal(store.unit.display($0)))° · \(Format.clock(stepStart))" }
-            ?? "Ingen data · \(Format.clock(stepStart))"
-        return ZStack(alignment: .topLeading) {
+        if let p = s.point {
+            let cx = min(max(x(at: p.time, width: width, start: start, end: end), Self.inset), width - Self.inset)
+            // A base that measures whole degrees gets whole degrees here too.
+            let value = store.baseKind.wholeDegrees
+                ? "\(Int(store.unit.display(p.internalC).rounded()))"
+                : Self.oneDecimal(store.unit.display(p.internalC))
+            let label = "\(value)° · \(Format.clockSeconds(p.time))"
+            ZStack(alignment: .topLeading) {
             Rectangle()
                 .fill(Color.ink.opacity(0.25))
                 .frame(width: 1, height: 100)
                 .position(x: cx, y: 50)
-            if let value {
                 Circle()
                     .fill(Color.coral)
                     .overlay(Circle().strokeBorder(Color.white, lineWidth: 2))
                     .frame(width: 12, height: 12)
-                    .position(x: cx, y: Self.y(value))
-            }
+                    .position(x: cx, y: Self.y(p.internalC))
             Text(label)
                 .font(.sora(13, .semibold))
                 .foregroundStyle(Color.ink)
@@ -164,11 +169,12 @@ struct TimeSeriesView: View {
                 .padding(.horizontal, 8)
                 .frame(height: 22)
                 .background(Capsule().fill(Color.bg))
-                .position(x: min(max(cx, 64), width - 64), y: -16)
+                .position(x: min(max(cx, 74), width - 74), y: -16)
+            }
+            .allowsHitTesting(false)
+            .transition(.opacity)
+            .accessibilityHidden(true)
         }
-        .allowsHitTesting(false)
-        .transition(.opacity)
-        .accessibilityHidden(true)
     }
 
     static func oneDecimal(_ v: Double) -> String {
@@ -278,8 +284,7 @@ private struct CurveCanvas: View {
     let end: Date
 
     var body: some View {
-        let segments = store.history.segments(from: start, to: end)
-        let latest = store.latest
+        let runs = store.history.drawnRuns(from: start, to: end, latest: store.latest)
         Canvas { ctx, size in
             var base = Path()
             base.move(to: CGPoint(x: 0, y: 100))
@@ -291,15 +296,9 @@ private struct CurveCanvas: View {
             let width = Double(size.width - 2 * TimeSeriesView.inset)
             func x(_ t: Date) -> Double { Double(TimeSeriesView.inset) + t.timeIntervalSince(start) / span * width }
 
-            for (i, run) in segments.enumerated() {
-                var xs = run.map { x($0.time) }
-                var ys = run.map { Double(TimeSeriesView.y($0.internalC)) }
-                // The line ends exactly at the newest reading, not at its bucket's average.
-                if i == segments.count - 1, let r = latest, let last = run.last,
-                   r.time > last.time, r.time <= end, r.time.timeIntervalSince(last.time) <= History.gap {
-                    xs.append(x(r.time))
-                    ys.append(Double(TimeSeriesView.y(r.internalC)))
-                }
+            for run in runs {
+                let xs = run.map { x($0.time) }
+                let ys = run.map { Double(TimeSeriesView.y($0.internalC)) }
                 var line = Path()
                 line.move(to: CGPoint(x: xs[0], y: ys[0]))
                 if xs.count == 1 {

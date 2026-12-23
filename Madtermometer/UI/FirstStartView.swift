@@ -78,7 +78,7 @@ struct FirstStartView: View {
             return "Slå Bluetooth til i Kontrolcenter. Appen fortsætter af sig selv."
         case .searching:
             switch store.discovered.count {
-            case 0: return "Tænd basen, og hold den tæt på telefonen."
+            case 0: return "Tænd basen, eller tag sonden ud af den. Hold den tæt på telefonen."
             case 1: return "\(selectedName) ligger tæt på. Er det den rigtige?"
             default:
                 return "Vi fandt \(Format.count(store.discovered.count)). Den nærmeste er valgt. Tryk på en anden for at skifte."

@@ -86,9 +86,22 @@ struct WaitingView: View {
 
     private var bodyText: String {
         switch mode {
-        case .waiting: return "Appen forbinder af sig selv, når basen er tændt og i nærheden."
+        case .waiting:
+            // After a while without finding it: the base may be off, or held by another phone.
+            // An AiLink case switches off while the probe is in it.
+            if store.baseKind.offWhenProbeDocked {
+                return store.searchStage == 2
+                    ? "Ligger sonden i basen? Så er basen slukket. Eller er den i brug af en anden?"
+                    : "Appen forbinder af sig selv, når sonden er taget ud af basen."
+            }
+            return store.searchStage == 2
+                ? "Er basen tændt? Eller er basen i brug af en anden?"
+                : "Appen forbinder af sig selv, når basen er tændt og i nærheden."
         case .connecting: return "Henter målingerne fra \(baseName)."
-        case .probeSilent: return "Sonden sender ingen måling. Tag den ud af laderen."
+        case .probeSilent:
+            return store.baseKind.offWhenProbeDocked
+                ? "Basen finder ingen sonde."
+                : "Sonden sender ingen måling. Tag den ud af laderen."
         case .bluetoothOff: return "Slå Bluetooth til i Kontrolcenter. Appen forbinder af sig selv bagefter."
         case .noPermission: return "Giv appen adgang i iPhones indstillinger, så den kan finde basen."
         }
@@ -139,10 +152,8 @@ struct WaitingView: View {
                     .font(.sora(20, .semibold))
                     .foregroundStyle(Color.ink)
                     .padding(.bottom, 24)
-                // Shown when open, so it always reflects the saved readings.
-                if showGraph {
-                    TimeSeriesView(store: store, fixedWindow: graphWindow, showsTarget: false)
-                }
+                // Always part of the sheet, so it slides with it.
+                TimeSeriesView(store: store, fixedWindow: graphWindow, showsTarget: false)
                 Button { showGraph = false } label: {
                     Text("Luk")
                         .font(.sora(15, .semibold))
